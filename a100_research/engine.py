@@ -1,0 +1,1955 @@
+"""Exact Python port of research/engine/*.mjs plus real-snapshot Paper replay."""
+
+from __future__ import annotations
+
+from collections import Counter
+import copy
+from dataclasses import dataclass, field
+import math
+from typing import Any, Callable
+
+from .ledger import (
+    LedgerError,
+    PaperLedger,
+    map_human_bins_to_shares,
+    raw_to_human,
+    scaled_float,
+)
+from .warehouse import PoolSegment, PoolSnapshot
+
+EPS = 1e-9
+
+DEFAULTS: dict[str, Any] = {
+    "binStepBps": 100,
+    "anchorPrice": 0.0001,
+    "maxInventoryRatio": 0.65,
+    "maxInventoryTokens": 200000,
+    "minSolReserve": 1,
+    "maxLossSol": 6,
+    "stressDrop": 0.6,
+    "maxBinShare": 0.1,
+    "lambda": 0.5,
+    "kappaSol": 0.2,
+    "targetRatio": 0.45,
+    "beta": 0.95,
+    "minImprovementSol": 0.005,
+    "uncertaintySol": 0.005,
+    "operationCostSol": 0.002,
+    "cooldownSeconds": 120,
+    "executionDelaySeconds": 10,
+    "maxRebalances": 8,
+    "maxTurnoverSol": 30,
+    "maxReferenceAge": 120,
+    "maxReferenceDivergence": 0.05,
+    "minDepthSol": 2,
+    "maxHolderShare": 0.55,
+    "minFlowSol": 1,
+    "markoutSeconds": 30,
+    "regimeLookback": 12,
+    "regimeMinObservations": 3,
+    "trendEfficiencyThreshold": 0.65,
+    "trendLogReturnThreshold": 0.025,
+    "stressLogReturnThreshold": 0.20,
+    "holderOutflowThreshold": 0.1,
+    "toxicMarkoutBps": 100,
+    "toxicMarkoutMinSamples": 3,
+    "forecastSteps": 8,
+    "forecastHorizonSeconds": 480,
+    "feeBps": 30,
+    "protocolShare": 0.05,
+    "slippageBps": 50,
+    "referencePrice": 0.0001,
+}
+
+TUNING_KEYS = (
+    "lambda",
+    "kappaSol",
+    "targetRatio",
+    "minImprovementSol",
+    "uncertaintySol",
+    "cooldownSeconds",
+)
+
+REGIME_TUNING_KEYS = (
+    "regimeLookback",
+    "trendEfficiencyThreshold",
+    "trendLogReturnThreshold",
+    "stressLogReturnThreshold",
+    "forecastHorizonSeconds",
+)
+
+ALL_TUNABLE_KEYS = TUNING_KEYS + REGIME_TUNING_KEYS
+
+
+def _js_round(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _clip(x: float, lo: float, hi: float) -> float:
+    return min(hi, max(lo, x))
+
+
+def _finite(v: Any, name: str, lo: float = 0.0, hi: float = float("inf")) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < lo or v > hi:
+        raise ValueError(f"{name} invalid")
+    return float(v)
+
+
+def config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    ov = overrides or {}
+    for k in ov:
+        if k not in DEFAULTS:
+            raise ValueError(f"Unknown parameter {k}")
+    c = {**DEFAULTS, **ov}
+    for k, v in c.items():
+        _finite(v, k)
+    for k in (
+        "maxInventoryRatio",
+        "stressDrop",
+        "maxBinShare",
+        "targetRatio",
+        "beta",
+        "maxReferenceDivergence",
+        "maxHolderShare",
+        "protocolShare",
+        "trendEfficiencyThreshold",
+        "holderOutflowThreshold",
+    ):
+        _finite(c[k], k, 0.0, 1.0)
+    if not (
+        isinstance(c["regimeLookback"], int)
+        and 3 <= c["regimeLookback"] <= 1000
+        and isinstance(c["regimeMinObservations"], int)
+        and 3 <= c["regimeMinObservations"] <= c["regimeLookback"]
+        and isinstance(c["toxicMarkoutMinSamples"], int)
+        and c["toxicMarkoutMinSamples"] >= 1
+    ):
+        raise ValueError("invalid regime sample domain")
+    if not (
+        c["beta"] < 1
+        and c["maxBinShare"] > 0
+        and c["binStepBps"] > 0
+        and c["anchorPrice"] > 0
+        and c["referencePrice"] > 0
+        and c["feeBps"] < 10000
+        and c["slippageBps"] < 10000
+        and isinstance(c["forecastSteps"], int)
+        and 2 <= c["forecastSteps"] <= 100
+        and c["forecastHorizonSeconds"] > 0
+        and isinstance(c["maxRebalances"], int)
+    ):
+        raise ValueError("invalid config domain")
+    return c
+
+
+def price(c: dict[str, Any], bid: int) -> float:
+    if isinstance(bid, bool) or not isinstance(bid, int):
+        raise ValueError("bin id must be integer")
+    p = c["anchorPrice"] * ((1.0 + c["binStepBps"] / 10000.0) ** bid)
+    if not math.isfinite(p) or p <= 0.0:
+        raise ValueError("bin price invalid")
+    return p
+
+
+def bin_id(c: dict[str, Any], p: float) -> int:
+    _finite(p, "price", 1e-300)
+    return _js_round(math.log(p / c["anchorPrice"]) / math.log(1.0 + c["binStepBps"] / 10000.0))
+
+
+def cvar(losses: list[float], beta: float) -> float:
+    if not losses:
+        raise ValueError("empty loss sample")
+    _finite(beta, "beta", 0.0, 1.0)
+    if beta >= 1.0 or any(not math.isfinite(v) or v < 0 for v in losses):
+        raise ValueError("invalid loss sample")
+    a = sorted(losses, reverse=True)
+    mass = len(a) * (1.0 - beta)
+    s = 0.0
+    for i, val in enumerate(a):
+        if i >= mass:
+            break
+        s += val * min(1.0, mass - i)
+    return s / mass
+
+
+def balances(s: dict[str, Any]) -> dict[str, float]:
+    bins = s["bins"]
+    if not bins:
+        return {
+            "x": s["wallet"]["x"] + s["pendingFees"]["x"],
+            "y": s["wallet"]["y"] + s["pendingFees"]["y"],
+        }
+    bx = 0.0
+    by = 0.0
+    for b in bins:
+        bx += b["x"]
+        by += b["y"]
+    return {
+        "x": s["wallet"]["x"] + s["pendingFees"]["x"] + bx,
+        "y": s["wallet"]["y"] + s["pendingFees"]["y"] + by,
+    }
+
+
+def nav(s: dict[str, Any], p: float) -> float:
+    b = balances(s)
+    return b["x"] * p + b["y"]
+
+
+def hodl(s: dict[str, Any], p: float) -> float:
+    return s["baseline"]["x"] * p + s["baseline"]["y"]
+
+
+def markout_summary(s: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for side in ("bid", "ask"):
+        rows = [m for m in s["marks"] if m["side"] == side]
+        n = sum(m["notional"] for m in rows)
+        out[side] = {
+            "count": len(rows),
+            "bps": (10000.0 * sum(m["net"] for m in rows) / n) if n > EPS else None,
+            "net": sum(m["net"] for m in rows),
+        }
+    eligible = sum(1 for f in s["fills"] if f["kind"] == "LP")
+    out["eligible"] = eligible
+    out["coverage"] = ((out["bid"]["count"] + out["ask"]["count"]) / eligible) if eligible else None
+    return out
+
+
+def report_at(s: dict[str, Any], p: float) -> dict[str, Any]:
+    b = balances(s)
+    v = nav(s, p)
+    gross_fee = s["feesEarned"]["x"] * p + s["feesEarned"]["y"]
+    reward = s["rewardsEarned"]["x"] * p + s["rewardsEarned"]["y"]
+    inventory = sum(f["q"] * (p - f["price"]) for f in s["fills"])
+    fair = sum(f["q"] * (p - f["reference"]) for f in s["fills"] if f["reference"] is not None)
+    adverse = sum(f["q"] * (f["price"] - f["reference"]) for f in s["fills"] if f["reference"] is not None)
+    unattributed = sum(f["q"] * (p - f["price"]) for f in s["fills"] if f["reference"] is None)
+    alpha = v - hodl(s, p)
+    pnl = v - s["initialNav"] - s["externalFlows"]
+    return {
+        "nav": v,
+        "pnl": pnl,
+        "alpha": alpha,
+        "hodl": hodl(s, p),
+        "solBenchmark": s["initialNav"] + s["externalFlows"],
+        "alphaSol": pnl,
+        "fee": gross_fee,
+        "reward": reward,
+        "feeX": s["feesEarned"]["x"],
+        "feeY": s["feesEarned"]["y"],
+        "inventory": inventory,
+        "fair": fair,
+        "adverse": adverse,
+        "unattributed": unattributed,
+        "cost": s["cost"],
+        "externalFlows": s["externalFlows"],
+        "reference": p,
+        "inventoryX": b["x"],
+        "inventoryY": b["y"],
+        "ratio": (b["x"] * p / v) if v > EPS else 0.0,
+        "residual": alpha - (inventory + gross_fee + reward - s["cost"]),
+        "unclaimed": dict(s["pendingFees"]),
+        "claimed": dict(s["claimed"]),
+        "markout": markout_summary(s),
+        "turnover": s["turnover"],
+        "rebalanceTurnover": s["rebalanceTurnover"],
+        "rebalances": s["rebalances"],
+    }
+
+
+def new_state(request: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
+    entry = request["entry"]
+    x = _finite(request["meme"], "meme")
+    y = _finite(request["sol"], "sol")
+    p = _finite(request["initialPrice"], "initialPrice", 1e-300)
+    bins = [
+        {
+            "id": int(b["id"]),
+            "x": _finite(b["x"], "bin x"),
+            "y": _finite(b["y"], "bin y"),
+            "liquidity": _finite(b["x"], "bin x") * price(c, int(b["id"])) + _finite(b["y"], "bin y"),
+        }
+        for b in (request.get("positionBins") or [])
+    ]
+    pending_fees = {
+        "x": _finite(request.get("pendingFeeX", 0.0), "pendingFeeX"),
+        "y": _finite(request.get("pendingFeeY", 0.0), "pendingFeeY"),
+    }
+    s: dict[str, Any] = {
+        "wallet": {"x": x, "y": y},
+        "bins": bins,
+        "pendingFees": pending_fees,
+        "feesEarned": {"x": 0.0, "y": 0.0},
+        "rewardsEarned": {"x": 0.0, "y": 0.0},
+        "poolBins": {},
+        "claimed": {"x": 0.0, "y": 0.0},
+        "fills": [],
+        "marks": [],
+        "market": None,
+        "history": [],
+        "baseline": {"x": 0.0, "y": 0.0},
+        "initialNav": 0.0,
+        "externalFlows": 0.0,
+        "cost": 0.0,
+        "turnover": 0.0,
+        "rebalances": 0,
+        "receipts": [],
+        "pending": None,
+        "lastActionTime": -1e12,
+        "curve": [],
+        "seen": set(),
+        "lastTime": -1,
+        "quality": [],
+        "status": "OPEN" if bins else "FLAT",
+        "decisions": [],
+        "allowDispose": request.get("allowDispose") is True,
+        "pool": request.get("pool"),
+        "goal": request.get("goal", "balanced"),
+        "riskLog": [],
+        "rebalanceTurnover": 0.0,
+    }
+    s["baseline"] = balances(s)
+    s["initialNav"] = nav(s, p)
+    return s
+
+
+def mature(s: dict[str, Any], c: dict[str, Any], m: dict[str, Any]) -> None:
+    if not m["ref"]["valid"]:
+        return
+    for f in s["fills"]:
+        if f["kind"] != "LP" or f.get("marked") or f["reference"] is None or m["t"] < f["t"] + c["markoutSeconds"]:
+            continue
+        f["marked"] = True
+        if m["t"] - f["t"] - c["markoutSeconds"] > c["maxReferenceAge"]:
+            continue
+        s["marks"].append(
+            {
+                "t": m["t"],
+                "fillId": f["id"],
+                "side": "bid" if f["q"] > 0 else "ask",
+                "notional": abs(f["q"]) * f["price"],
+                "net": f["q"] * (m["ref"]["price"] - f["price"]) + f["feeX"] * m["ref"]["price"] + f["feeY"],
+            }
+        )
+
+
+def reference(e: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
+    refs = e.get("references")
+    if not isinstance(refs, list):
+        return {"valid": False, "reason": "MISSING_REFERENCES"}
+    if e.get("paperTargetMode") is True:
+        r = e.get("targetReference")
+        if (
+            not r
+            or r.get("pool") != e.get("pool")
+            or r.get("basis") != "TARGET_BIN_SNAPSHOT"
+            or not isinstance(r.get("price"), (int, float))
+            or not math.isfinite(r["price"])
+            or r["price"] <= 0
+            or not isinstance(r.get("depth"), (int, float))
+            or not math.isfinite(r["depth"])
+            or r["depth"] < 0.0
+            or not isinstance(r.get("observedAt"), (int, float))
+            or not isinstance(r.get("availableAt"), (int, float))
+            or r["observedAt"] > r["availableAt"]
+            or r["availableAt"] > e["t"]
+            or r["observedAt"] < e["t"] - c["maxReferenceAge"]
+        ):
+            return {"valid": False, "reason": "REFERENCE_UNAVAILABLE"}
+        return {
+            "valid": True,
+            "price": float(r["price"]),
+            "depth": float(r["depth"]),
+            "pools": [e["pool"]],
+            "basis": "TARGET_POOL",
+            "confidence": "LOW",
+            "divergence": None,
+            "expiresAt": r["observedAt"] + c["maxReferenceAge"],
+        }
+    rs = []
+    for r in refs:
+        obs_at = r.get("observedAt", r.get("availableAt"))
+        if (
+            r.get("pool") != e.get("pool")
+            and isinstance(r.get("pool"), str)
+            and isinstance(r.get("price"), (int, float))
+            and not isinstance(r.get("price"), bool)
+            and r["price"] > 0
+            and math.isfinite(r["price"])
+            and isinstance(r.get("depth"), (int, float))
+            and not isinstance(r.get("depth"), bool)
+            and math.isfinite(r["depth"])
+            and r["depth"] >= c["minDepthSol"]
+            and isinstance(r.get("availableAt"), (int, float))
+            and math.isfinite(r["availableAt"])
+            and e["t"] - c["maxReferenceAge"] <= r["availableAt"] <= e["t"]
+            and isinstance(obs_at, (int, float))
+            and math.isfinite(obs_at)
+            and e["t"] - c["maxReferenceAge"] <= obs_at <= r["availableAt"]
+        ):
+            rs.append(r)
+    uniq_map: dict[str, dict[str, Any]] = {}
+    for r in sorted(rs, key=lambda x: x["availableAt"]):
+        uniq_map[r["pool"]] = r
+    uniq = list(uniq_map.values())
+    if e.get("paperTargetMode") is True or not uniq:
+        r = e.get("targetReference")
+        if (
+            not r
+            or r.get("pool") != e.get("pool")
+            or r.get("basis") != "TARGET_BIN_SNAPSHOT"
+            or not isinstance(r.get("price"), (int, float))
+            or not math.isfinite(r["price"])
+            or r["price"] <= 0
+            or not isinstance(r.get("depth"), (int, float))
+            or not math.isfinite(r["depth"])
+            or r["depth"] < (0.0 if e.get("paperTargetMode") is True else c["minDepthSol"])
+            or not isinstance(r.get("observedAt"), (int, float))
+            or not isinstance(r.get("availableAt"), (int, float))
+            or r["observedAt"] > r["availableAt"]
+            or r["availableAt"] > e["t"]
+            or r["observedAt"] < e["t"] - c["maxReferenceAge"]
+        ):
+            return {"valid": False, "reason": "REFERENCE_UNAVAILABLE"}
+        return {
+            "valid": True,
+            "price": float(r["price"]),
+            "depth": float(r["depth"]),
+            "pools": [e["pool"]],
+            "basis": "TARGET_POOL",
+            "confidence": "LOW",
+            "divergence": None,
+            "expiresAt": r["observedAt"] + c["maxReferenceAge"],
+        }
+    ps = [float(r["price"]) for r in uniq]
+    depth = sum(float(r["depth"]) for r in uniq)
+    if not math.isfinite(depth) or depth <= 0:
+        return {"valid": False, "reason": "REFERENCE_NUMERIC_DOMAIN"}
+    p = sum(float(r["price"]) * (float(r["depth"]) / depth) for r in uniq)
+    if not math.isfinite(p) or p <= 0:
+        return {"valid": False, "reason": "REFERENCE_NUMERIC_DOMAIN"}
+    div = (max(ps) - min(ps)) / p
+    if div > c["maxReferenceDivergence"]:
+        return {"valid": False, "reason": "REFERENCE_DIVERGENCE"}
+    return {
+        "valid": True,
+        "price": p,
+        "depth": depth,
+        "pools": [r["pool"] for r in uniq],
+        "basis": "MULTI_POOL" if len(uniq) > 1 else "SINGLE_POOL",
+        "confidence": "HIGHER" if len(uniq) > 1 else "MEDIUM",
+        "divergence": div if len(uniq) > 1 else None,
+        "expiresAt": min(r.get("observedAt", r["availableAt"]) + c["maxReferenceAge"] for r in uniq),
+    }
+
+
+def fresh(s: dict[str, Any], c: dict[str, Any], t: float | None = None) -> bool:
+    if t is None:
+        t = s["lastTime"]
+    m = s.get("market")
+    return bool(
+        m
+        and m.get("ref", {}).get("valid")
+        and m["t"] <= t <= m["ref"]["expiresAt"]
+        and t - m["t"] <= c["maxReferenceAge"]
+    )
+
+
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
+    m = s.get("market")
+    if not m or not fresh(s, c):
+        return {"regime": "UNKNOWN", "flags": ["REFERENCE_UNAVAILABLE"], "features": {}}
+    flags: list[str] = []
+    paper = m.get("paperTargetMode") is True
+    if m.get("tokenSafe") is False or (not paper and m.get("tokenSafe") is not True):
+        flags.append("TOKEN_RISK")
+    elif m.get("tokenSafe") is not True:
+        flags.append("TOKEN_SAFETY_UNKNOWN")
+    if not _is_finite_num(m.get("holderShare")):
+        flags.append("HOLDER_UNKNOWN")
+    elif m["holderShare"] > c["maxHolderShare"]:
+        flags.append("HOLDER_CONCENTRATION")
+    if not _is_finite_num(m.get("exitDepth")) or m["exitDepth"] < c["minDepthSol"]:
+        flags.append("EXIT_DEPTH_LOW")
+    if (_is_finite_num(m.get("flowSol")) and m["flowSol"] < c["minFlowSol"]) or (
+        not paper and not _is_finite_num(m.get("flowSol"))
+    ):
+        flags.append("FLOW_LOW")
+    if not _is_finite_num(m.get("holderOutflow")) or not _is_finite_num(m.get("buyImbalance")):
+        flags.append("FLOW_UNKNOWN")
+
+    ps = [x["ref"]["price"] for x in s["history"][-c["regimeLookback"] :]]
+    returns = [math.log(ps[i + 1] / ps[i]) for i in range(len(ps) - 1)]
+    trend = sum(returns) if returns else 0.0
+    volatility = math.sqrt(sum(r * r for r in returns))
+    path = sum(abs(r) for r in returns)
+    efficiency = (abs(trend) / path) if path > EPS else 0.0
+
+    mat = markout_summary(s)
+    if mat["bid"]["count"] >= c["toxicMarkoutMinSamples"] and mat["bid"]["bps"] < -c["toxicMarkoutBps"]:
+        flags.append("TOXIC_BID")
+    if mat["ask"]["count"] >= c["toxicMarkoutMinSamples"] and mat["ask"]["bps"] < -c["toxicMarkoutBps"]:
+        flags.append("TOXIC_ASK")
+
+    regime = "HEALTHY_RANGE"
+    if (
+        "TOKEN_RISK" in flags
+        or "EXIT_DEPTH_LOW" in flags
+        or any(r < -c["stressLogReturnThreshold"] for r in returns)
+    ):
+        regime = "STRESS"
+    elif not paper and (
+        "HOLDER_UNKNOWN" in flags or "FLOW_UNKNOWN" in flags or len(ps) < c["regimeMinObservations"]
+    ):
+        regime = "UNKNOWN"
+    elif (
+        _is_finite_num(m.get("holderOutflow"))
+        and _is_finite_num(m.get("buyImbalance"))
+        and m["holderOutflow"] > c["holderOutflowThreshold"]
+        and m["buyImbalance"] < 0
+    ):
+        regime = "DISTRIBUTION_RANGE"
+    elif "FLOW_LOW" in flags:
+        regime = "DEAD_RANGE"
+    elif efficiency > c["trendEfficiencyThreshold"] and trend > c["trendLogReturnThreshold"]:
+        regime = "UPTREND"
+    elif efficiency > c["trendEfficiencyThreshold"] and trend < -c["trendLogReturnThreshold"]:
+        regime = "DOWNTREND"
+
+    if paper and len(ps) < c["regimeMinObservations"]:
+        flags.append("REGIME_WARMUP_PROVISIONAL")
+
+    return {
+        "regime": regime,
+        "flags": flags,
+        "features": {
+            "trend": trend,
+            "volatility": volatility,
+            "efficiency": efficiency,
+            "buyImbalance": m.get("buyImbalance"),
+            "holderOutflow": m.get("holderOutflow"),
+            "markout": mat,
+        },
+        "calibration": "UNCALIBRATED_RULES",
+    }
+
+
+def reference_uncertainty(s: dict[str, Any], c: dict[str, Any]) -> float:
+    m = s.get("market") or {}
+    conf = (m.get("ref") or {}).get("confidence")
+    missing = m.get("paperTargetMode") is True and (
+        not _is_finite_num(m.get("holderShare"))
+        or not _is_finite_num(m.get("holderOutflow"))
+        or not _is_finite_num(m.get("flowSol"))
+        or m.get("tokenSafe") is None
+        or len(s.get("history", [])) < c["regimeMinObservations"]
+    )
+    mult = 2.0 if conf == "LOW" else 1.5 if conf == "MEDIUM" else 1.0
+    return c["uncertaintySol"] * mult * (1.5 if missing else 1.0)
+
+
+def market_admission(g: dict[str, Any]) -> bool:
+    return g["regime"] in ("HEALTHY_RANGE", "UPTREND", "DOWNTREND") and "HOLDER_CONCENTRATION" not in g["flags"]
+
+
+def exit_exposure(s: dict[str, Any], c: dict[str, Any], p: float) -> dict[str, Any]:
+    b = balances(s)
+    depth = (s.get("market") or {}).get("exitDepth")
+    prosp_x = b["x"] + sum(i["y"] / price(c, i["id"]) for i in s["bins"])
+    valid = (
+        _is_finite_num(p)
+        and p > 0
+        and _is_finite_num(depth)
+        and depth >= 0
+        and all(_is_finite_num(v) and v >= 0 for v in (b["x"], b["y"], prosp_x))
+        and math.isfinite(b["x"] * p)
+        and math.isfinite(prosp_x * p)
+    )
+    if not valid:
+        return {
+            "status": "UNAVAILABLE",
+            "capacitySol": None,
+            "currentHeadroomSol": None,
+            "prospectiveHeadroomSol": None,
+        }
+    cur_notional = b["x"] * p
+    prosp_notional = prosp_x * p
+    return {
+        "status": "PROXY_ONLY",
+        "capacitySol": depth,
+        "currentInventoryMeme": b["x"],
+        "prospectiveInventoryMeme": prosp_x,
+        "currentNotionalSol": cur_notional,
+        "prospectiveNotionalSol": prosp_notional,
+        "currentHeadroomSol": depth - cur_notional,
+        "prospectiveHeadroomSol": depth - prosp_notional,
+    }
+
+
+def risk(s: dict[str, Any], c: dict[str, Any], p: float) -> dict[str, Any]:
+    b = balances(s)
+    v = nav(s, p)
+    bid = sum(i["y"] for i in s["bins"])
+    post_x = b["x"] + sum(i["y"] / price(c, i["id"]) for i in s["bins"])
+    post_y = b["y"] - bid
+    stress_p = p * (1.0 - c["stressDrop"])
+    stressed_val = b["x"] * stress_p + b["y"] - sum(i["y"] * max(0.0, 1.0 - stress_p / price(c, i["id"])) for i in s["bins"])
+    loss = max(0.0, v - stressed_val, s["initialNav"] + s["externalFlows"] - stressed_val)
+    denom = post_x * p + post_y
+    worst_ratio = (post_x * p / denom) if denom > EPS else 0.0
+    ex = exit_exposure(s, c, p)
+    violations: list[str] = []
+    if s.get("market", {}).get("ref", {}).get("valid") and (
+        ex["status"] != "PROXY_ONLY" or ex["prospectiveHeadroomSol"] < -EPS
+    ):
+        violations.append("EXIT_CAPACITY")
+    if s["wallet"]["y"] < c["minSolReserve"] - EPS:
+        violations.append("SOL_RESERVE")
+    if post_x > c["maxInventoryTokens"] + EPS:
+        violations.append("INVENTORY_QUANTITY")
+    if worst_ratio > c["maxInventoryRatio"] + EPS:
+        violations.append("INVENTORY_RATIO")
+    if loss > c["maxLossSol"] + EPS:
+        violations.append("STRESS_LOSS")
+    return {
+        "bid": bid,
+        "postX": post_x,
+        "postY": post_y,
+        "worstRatio": worst_ratio,
+        "stressLoss": loss,
+        "stressedValue": stressed_val,
+        "exitExposure": ex,
+        "violations": violations,
+    }
+
+
+def bid_cap(s: dict[str, Any], c: dict[str, Any], p: float, unit_bins: list[dict[str, Any]] | None = None) -> float:
+    r = risk(s, c, p)
+    v = nav(s, p)
+    if r["violations"] or not (v > EPS):
+        return 0.0
+    stress_p = p * (1.0 - c["stressDrop"])
+    units = unit_bins if unit_bins is not None else [{"id": None, "y": 1.0}]
+    quantity = sum(u["y"] / (p if u["id"] is None else price(c, u["id"])) for u in units)
+    stress = sum(u["y"] * max(0.0, 1.0 - stress_p / (p if u["id"] is None else price(c, u["id"]))) for u in units)
+    ratio_slope = (1.0 - c["maxInventoryRatio"]) * quantity * p + c["maxInventoryRatio"]
+    caps = [
+        s["wallet"]["y"] - c["minSolReserve"],
+        (c["maxInventoryTokens"] - r["postX"]) / quantity,
+        (c["maxInventoryRatio"] * (r["postX"] * p + r["postY"]) - r["postX"] * p) / ratio_slope,
+    ]
+    if r["exitExposure"]["status"] == "PROXY_ONLY":
+        caps.append(r["exitExposure"]["prospectiveHeadroomSol"] / (quantity * p))
+    elif s.get("market", {}).get("ref", {}).get("valid"):
+        return 0.0
+    if stress > 0:
+        caps.append((c["maxLossSol"] - r["stressLoss"]) / stress)
+    return max(0.0, min(caps))
+
+
+def weights(n: int, shape: str, alpha: float, skew: float = 0.0) -> list[float]:
+    if shape not in ("spot", "curve", "bid_ask", "hybrid"):
+        raise ValueError("unknown shape")
+    _finite(alpha, "hybrid alpha", 0.0, 1.0)
+    edge = [0.1 + ((i + 1) / n) ** 2 for i in range(n)]
+    edge_sum = sum(edge)
+    curve = [math.exp(-3.0 * ((i + 1) / n) ** 2) for i in range(n)]
+    raw = []
+    for i in range(n):
+        if shape == "spot":
+            base_w = 1.0 / n
+        elif shape == "curve":
+            base_w = curve[i]
+        elif shape == "bid_ask":
+            base_w = edge[i] / edge_sum
+        else:
+            base_w = alpha / n + (1.0 - alpha) * edge[i] / edge_sum
+        raw.append(base_w * math.exp(skew * (i + 1) / n))
+    tot = sum(raw)
+    return [x / tot for x in raw]
+
+
+def plan_bins(c: dict[str, Any], p: float, bid: float, ask: float, spec: dict[str, Any]) -> list[dict[str, Any]]:
+    mid = bin_id(c, p)
+    n = spec["width"]
+    wb = weights(n, spec["shape"], spec.get("alphaBid", 0.5), spec.get("skewBid", 0.0))
+    wa = weights(n, spec["shape"], spec.get("alphaAsk", 0.5), spec.get("skewAsk", 0.0))
+    active = spec.get("active", 0.0)
+    bmap: dict[int, dict[str, Any]] = {}
+
+    def add(bid_: int, x: float, y: float) -> None:
+        b = bmap.get(bid_)
+        if b is None:
+            b = {"id": bid_, "x": 0.0, "y": 0.0, "liquidity": 0.0}
+            bmap[bid_] = b
+        b["x"] += x
+        b["y"] += y
+        b["liquidity"] = b["x"] * price(c, bid_) + b["y"]
+
+    ax = [w / price(c, mid + 1 + i) for i, w in enumerate(wa)]
+    axs = sum(ax)
+    for i in range(n):
+        add(mid - 1 - i, 0.0, bid * (1.0 - active) * wb[i])
+        add(mid + 1 + i, ask * (1.0 - active) * ax[i] / axs, 0.0)
+    add(mid, ask * active, bid * active)
+    return [b for b in sorted(bmap.values(), key=lambda r: r["id"]) if b["liquidity"] > EPS]
+
+
+def deploy(s: dict[str, Any], c: dict[str, Any], p: float, spec: dict[str, Any]) -> dict[str, float]:
+    cap = bid_cap(s, c, p, plan_bins(c, p, 1.0, 0.0, spec))
+    bid = min(spec["bidFraction"] * cap, max(0.0, s["wallet"]["y"] - c["minSolReserve"]))
+    ask = s["wallet"]["x"] * spec["askFraction"]
+    bins = plan_bins(c, p, bid, ask, spec)
+    s["wallet"]["y"] -= sum(b["y"] for b in bins)
+    s["wallet"]["x"] -= sum(b["x"] for b in bins)
+    for b in bins:
+        old = next((a for a in s["bins"] if a["id"] == b["id"]), None)
+        if old:
+            old["x"] += b["x"]
+            old["y"] += b["y"]
+            old["liquidity"] += b["liquidity"]
+        else:
+            s["bins"].append(b)
+    s["status"] = "OPEN" if s["bins"] else "FLAT"
+    return {"bid": bid, "ask": ask}
+
+
+def _pay(s: dict[str, Any], cost: float) -> None:
+    if s["wallet"]["y"] + EPS < cost:
+        raise ValueError("insufficient SOL for cost")
+    s["wallet"]["y"] = max(0.0, s["wallet"]["y"] - cost)
+    s["cost"] += cost
+
+
+def _release(s: dict[str, Any], fraction: float = 1.0) -> None:
+    for b in s["bins"]:
+        s["wallet"]["x"] += b["x"] * fraction
+        s["wallet"]["y"] += b["y"] * fraction
+        b["x"] *= 1.0 - fraction
+        b["y"] *= 1.0 - fraction
+        b["liquidity"] *= 1.0 - fraction
+    s["bins"] = [b for b in s["bins"] if b["liquidity"] > EPS]
+    s["status"] = "OPEN" if s["bins"] else "FLAT"
+
+
+def _claim(s: dict[str, Any]) -> None:
+    s["wallet"]["x"] += s["pendingFees"]["x"]
+    s["wallet"]["y"] += s["pendingFees"]["y"]
+    s["claimed"]["x"] += s["pendingFees"]["x"]
+    s["claimed"]["y"] += s["pendingFees"]["y"]
+    s["pendingFees"] = {"x": 0.0, "y": 0.0}
+
+
+def _spot(s: dict[str, Any], c: dict[str, Any], p: float, q: float, m: dict[str, Any], t: float) -> float:
+    if not m or not m.get("ref", {}).get("valid") or not _is_finite_num(m.get("exitDepth")) or m["exitDepth"] <= 0:
+        return 0.0
+    amount = min(abs(q), m["exitDepth"] / p)
+    sign = 1.0 if q > 0 else -1.0 if q < 0 else 0.0
+    e = p * (1.0 + sign * c["slippageBps"] / 10000.0)
+    amount = min(amount, s["wallet"]["y"] / e if sign > 0 else s["wallet"]["x"])
+    if amount < EPS:
+        return 0.0
+    d = sign * amount
+    s["wallet"]["x"] += d
+    s["wallet"]["y"] -= d * e
+    s["turnover"] += amount * e
+    s["fills"].append(
+        {"id": f"spot:{len(s['fills'])}", "t": t, "kind": "SPOT", "q": d, "price": e, "reference": p, "feeX": 0.0, "feeY": 0.0}
+    )
+    return d
+
+
+def apply_action(s: dict[str, Any], c: dict[str, Any], action: dict[str, Any], t: float, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+    opts = opts or {}
+    p = s["market"]["ref"]["price"] if fresh(s, c, t) else None
+    k = action["type"]
+    if k == "REPOSITION":
+        if not s["bins"]:
+            raise ValueError("REPOSITION_REQUIRES_POSITION")
+        if t - s["lastActionTime"] < c["cooldownSeconds"]:
+            raise ValueError("REPOSITION_COOLDOWN")
+        if not (s["rebalances"] < c["maxRebalances"] and s["rebalanceTurnover"] + s["turnover"] < c["maxTurnoverSol"]):
+            raise ValueError("REBALANCE_BUDGET")
+    if k in ("DISPOSE", "REMOVE_AND_DISPOSE") and s.get("allowDispose") is not True:
+        raise ValueError("DISPOSAL_NOT_ALLOWED")
+    if k in ("HOLD", "NO_LP"):
+        return {"status": "NO_ACTION"}
+    if k in ("FUND", "WITHDRAW"):
+        if p is None:
+            raise ValueError("reference required for external flows")
+        x = _finite(action.get("x", 0.0), "flow x")
+        y = _finite(action.get("y", 0.0), "flow y")
+        sign = 1.0 if k == "FUND" else -1.0
+        if sign < 0 and (x > min(s["wallet"]["x"], s["baseline"]["x"]) + EPS or y > min(s["wallet"]["y"], s["baseline"]["y"]) + EPS):
+            raise ValueError("withdraw exceeds wallet or matched HODL inventory")
+        s["wallet"]["x"] += sign * x
+        s["wallet"]["y"] += sign * y
+        s["baseline"]["x"] += sign * x
+        s["baseline"]["y"] += sign * y
+        s["externalFlows"] += sign * (x * p + y)
+        return {"status": "CONFIRMED"}
+    if p is None and k not in ("CLAIM", "REMOVE", "REMOVE_AND_HOLD", "REDUCE"):
+        raise ValueError(f"reference required for {k}")
+    _pay(s, c["operationCostSol"])
+    if opts.get("fail"):
+        return {"status": "FAILED", "reason": "SYNTHETIC_FAILURE"}
+    if k == "CLAIM":
+        _claim(s)
+        return {"status": "CONFIRMED"}
+    if k == "DISPOSE":
+        wanted = min(_finite(action.get("quantity", s["wallet"]["x"]), "dispose quantity"), s["wallet"]["x"])
+        sold = -_spot(s, c, p, -wanted, s["market"], t)
+        return {"status": "PARTIAL" if sold + EPS < wanted else "CONFIRMED", "sold": sold, "remainingInventory": s["wallet"]["x"]}
+    if k in ("REDUCE", "REMOVE", "REMOVE_AND_HOLD", "REMOVE_AND_DISPOSE"):
+        frac = _finite(action.get("fraction", 0.5), "reduce fraction", 0.0, 1.0) if k == "REDUCE" else 1.0
+        _release(s, frac * (0.5 if opts.get("partial") else 1.0))
+        if k.startswith("REMOVE"):
+            _claim(s)
+        remaining = s["wallet"]["x"]
+        sold = 0.0
+        if k == "REMOVE_AND_DISPOSE" and not opts.get("partial"):
+            sold = -_spot(s, c, p, -s["wallet"]["x"], s["market"], t)
+            remaining = s["wallet"]["x"]
+        return {
+            "status": "PARTIAL" if (opts.get("partial") or (k == "REMOVE_AND_DISPOSE" and remaining > EPS)) else "CONFIRMED",
+            "remainingInventory": remaining,
+            "sold": sold,
+        }
+    if k not in ("OPEN", "ADD", "REPOSITION"):
+        raise ValueError(f"unsupported action {k}")
+    if k == "OPEN" and s["bins"]:
+        raise ValueError("OPEN requires flat position")
+    if k == "REPOSITION":
+        s["rebalanceTurnover"] += sum(b["x"] * p + b["y"] for b in s["bins"])
+        _release(s)
+        _claim(s)
+        s["rebalances"] += 1
+        if opts.get("partial"):
+            return {"status": "PARTIAL", "reason": "REMOVED_NOT_REDEPLOYED"}
+    if action.get("acquireSol"):
+        budget = min(_finite(action["acquireSol"], "acquireSol"), max(0.0, s["wallet"]["y"] - c["minSolReserve"]))
+        _spot(s, c, p, budget / (p * (1.0 + c["slippageBps"] / 10000.0)), s["market"], t)
+    spec = dict(action["spec"])
+    d = deploy(s, c, p, spec)
+    if k == "REPOSITION":
+        s["rebalanceTurnover"] += d["bid"] + d["ask"] * p
+    return {"status": "PARTIAL" if opts.get("partial") else "CONFIRMED", **d}
+
+
+def _swap_event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any]) -> dict[str, Any]:
+    p = price(c, e["bin"])
+    q = _finite(e["baseQty"], "swap baseQty")
+    ext = _finite(e.get("externalLiquiditySol") if e.get("externalLiquiditySol") is not None else s["poolBins"].get(e["bin"]), "external liquidity", EPS)
+    fx = _finite(e["mmFeeX"], "MM fee X")
+    fy = _finite(e["mmFeeY"], "MM fee Y")
+    b = next((x for x in s["bins"] if x["id"] == e["bin"]), None)
+    if not b or b["liquidity"] < EPS or q == 0:
+        return {"status": "NO_ACTIVE_EXPOSURE", "requestedBaseQty": 0.0, "filledBaseQty": 0.0}
+    share = b["liquidity"] / (ext + b["liquidity"])
+    if share > c["maxBinShare"] + EPS:
+        s["quality"].append({"id": e["id"], "reason": "FROZEN_PATH_SHARE_LIMIT", "share": share})
+        return {"status": "SHARE_LIMIT", "requestedBaseQty": 0.0, "filledBaseQty": 0.0, "share": share}
+    requested = q * share
+    amount = min(requested, b["y"] / p if e["side"] == "LP_BUY" else b["x"])
+    if amount < EPS:
+        return {"status": "INVENTORY_UNAVAILABLE", "requestedBaseQty": requested, "filledBaseQty": 0.0, "share": share}
+    d = amount if e["side"] == "LP_BUY" else -amount
+    ratio = amount / q
+    fee_x = fx * ratio
+    fee_y = fy * ratio
+    b["x"] = max(0.0, b["x"] + d)
+    b["y"] = max(0.0, b["y"] - d * p)
+    s["pendingFees"]["x"] += fee_x
+    s["pendingFees"]["y"] += fee_y
+    s["feesEarned"]["x"] += fee_x
+    s["feesEarned"]["y"] += fee_y
+    ref = s["market"]["ref"]["price"] if fresh(s, c, e["t"]) else None
+    s["fills"].append(
+        {
+            "id": e["id"],
+            "t": e["t"],
+            "kind": "LP",
+            "bin": e["bin"],
+            "q": d,
+            "price": p,
+            "reference": ref,
+            "feeX": fee_x,
+            "feeY": fee_y,
+            "share": share,
+        }
+    )
+    return {"status": "INVENTORY_LIMITED" if amount + EPS < requested else "FILLED_PROXY", "requestedBaseQty": requested, "filledBaseQty": amount, "share": share}
+
+
+def _record(s: dict[str, Any], p: float, t: float) -> None:
+    v = nav(s, p)
+    adjusted = v - s["externalFlows"]
+    peak = max([s["initialNav"], *[x["adjusted"] for x in s["curve"]], adjusted])
+    s["curve"].append({"t": t, "nav": v, "adjusted": adjusted, "drawdown": ((peak - adjusted) / peak) if peak > EPS else 0.0, **balances(s)})
+
+
+def event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any], record_risk: bool = True) -> dict[str, Any] | None:
+    eid = e["id"]
+    if eid in s["seen"]:
+        raise ValueError("duplicate event")
+    s["seen"].add(eid)
+    s["lastTime"] = e["t"]
+    fill_res = None
+    et = e["type"]
+    if et == "MARKET":
+        if not s["pool"]:
+            s["pool"] = e["pool"]
+        ref = reference(e, c)
+        s["market"] = {**e, "ref": ref}
+        if ref["valid"]:
+            s["history"].append(s["market"])
+            mature(s, c, s["market"])
+        else:
+            s["quality"].append({"id": eid, "reason": ref["reason"]})
+    elif et == "SWAP":
+        fill_res = _swap_event(s, c, e)
+    elif et == "POOL_STATE":
+        s["poolBins"] = {int(b["id"]): _finite(b["externalLiquiditySol"], "external liquidity", EPS) for b in e["bins"]}
+    elif et == "LIQUIDITY_UPDATE":
+        s["poolBins"][int(e["bin"])] = _finite(e["externalLiquiditySol"], "external liquidity", EPS)
+    elif et == "REWARD":
+        if s["bins"]:
+            rx = _finite(e.get("x", 0.0), "reward x")
+            ry = _finite(e.get("y", 0.0), "reward y")
+            s["pendingFees"]["x"] += rx
+            s["pendingFees"]["y"] += ry
+            s["rewardsEarned"]["x"] += rx
+            s["rewardsEarned"]["y"] += ry
+    else:
+        raise ValueError("unknown event type")
+    if record_risk and fresh(s, c, e["t"]):
+        _record(s, s["market"]["ref"]["price"], e["t"])
+        r = risk(s, c, s["market"]["ref"]["price"])
+        if r["violations"]:
+            s["riskLog"].append({"t": e["t"], "event": eid, **r})
+    return fill_res
+
+
+def _clone_state_for_sim(s: dict[str, Any], history_keep: int = 64) -> dict[str, Any]:
+    """Fast structural clone for scenario evaluation without deep-copying immutable history/poolBins."""
+    return {
+        "wallet": {"x": s["wallet"]["x"], "y": s["wallet"]["y"]},
+        "bins": [{"id": b["id"], "x": b["x"], "y": b["y"], "liquidity": b["liquidity"]} for b in s["bins"]],
+        "pendingFees": {"x": s["pendingFees"]["x"], "y": s["pendingFees"]["y"]},
+        "feesEarned": {"x": s["feesEarned"]["x"], "y": s["feesEarned"]["y"]},
+        "rewardsEarned": {"x": s["rewardsEarned"]["x"], "y": s["rewardsEarned"]["y"]},
+        "poolBins": s["poolBins"],
+        "claimed": {"x": s["claimed"]["x"], "y": s["claimed"]["y"]},
+        "fills": [dict(f) for f in s["fills"]],
+        "marks": list(s["marks"]),
+        "market": s["market"],
+        "history": s["history"][-history_keep:],
+        "baseline": {"x": s["baseline"]["x"], "y": s["baseline"]["y"]},
+        "initialNav": s["initialNav"],
+        "externalFlows": s["externalFlows"],
+        "cost": s["cost"],
+        "turnover": s["turnover"],
+        "rebalances": s["rebalances"],
+        "receipts": list(s["receipts"]),
+        "pending": None if s.get("pending") is None else copy.deepcopy(s["pending"]),
+        "lastActionTime": s["lastActionTime"],
+        "curve": [],
+        "seen": set(s["seen"]) if isinstance(s.get("seen"), set) else set(),
+        "lastTime": s["lastTime"],
+        "quality": list(s["quality"]),
+        "status": s["status"],
+        "decisions": s["decisions"],
+        "allowDispose": s["allowDispose"],
+        "pool": s["pool"],
+        "goal": s["goal"],
+        "riskLog": [],
+        "rebalanceTurnover": s["rebalanceTurnover"],
+    }
+
+
+def execute_pending(s: dict[str, Any], c: dict[str, Any], t: float, record_curve: bool = True) -> None:
+    op = s.get("pending")
+    if not op:
+        return
+    if op["expires"] is not None and t > op["expires"]:
+        s["pending"] = None
+        s["receipts"].append({"id": op["id"], "t": t, "action": op["action"]["type"], "status": "EXPIRED"})
+        return
+    if t < op["due"]:
+        return
+    s["pending"] = None
+    trial = _clone_state_for_sim(s, history_keep=c["regimeLookback"])
+    trial["pending"] = None
+    try:
+        res = apply_action(trial, c, op["action"], t, op["options"])
+        modeled_cost = trial["cost"] - s["cost"]
+        modeled_turn = trial["turnover"] + trial["rebalanceTurnover"] - s["turnover"] - s["rebalanceTurnover"]
+        if op["action"]["type"] in ("OPEN", "ADD", "REPOSITION") and res.get("status") != "FAILED" and res.get("reason") != "REMOVED_NOT_REDEPLOYED":
+            if not trial.get("market", {}).get("ref", {}).get("valid"):
+                raise ValueError("invalid execution reference")
+            r = risk(trial, c, trial["market"]["ref"]["price"])
+            g = classify(trial, c)
+            if not fresh(trial, c, t):
+                raise ValueError("stale execution reference")
+            if trial["rebalances"] > c["maxRebalances"] or trial["rebalanceTurnover"] + trial["turnover"] > c["maxTurnoverSol"]:
+                raise ValueError("turnover budget exceeded")
+            if "TOXIC_BID" in g["flags"] and any(b["y"] > EPS for b in trial["bins"]):
+                raise ValueError("toxic bid blocked")
+            if "TOXIC_ASK" in g["flags"] and any(b["x"] > EPS for b in trial["bins"]):
+                raise ValueError("toxic ask blocked")
+            if r["violations"]:
+                raise ValueError("execution risk: " + ",".join(r["violations"]))
+            if not market_admission(g):
+                raise ValueError("market admission changed")
+        s.clear()
+        s.update(trial)
+        s["lastActionTime"] = t
+        s["receipts"].append(
+            {
+                "id": op["id"],
+                "t": t,
+                "action": op["action"]["type"],
+                **res,
+                "modeledCostSol": modeled_cost,
+                "modeledTurnoverSol": modeled_turn,
+            }
+        )
+        if record_curve and fresh(s, c, t):
+            _record(s, s["market"]["ref"]["price"], t)
+    except Exception as err:
+        s["pending"] = None
+        s["receipts"].append({"id": op["id"], "t": t, "action": op["action"]["type"], "status": "REJECTED", "reason": str(err)})
+
+
+def submit(s: dict[str, Any], c: dict[str, Any], action: dict[str, Any], t: float, options: dict[str, Any] | None = None) -> None:
+    if s.get("pending"):
+        raise ValueError("operation already pending")
+    opts = copy.deepcopy(options or {})
+    oid = f"operation:{len(s['receipts'])}"
+    exp = None if opts.get("expiresAfterSeconds") is None else t + _finite(opts["expiresAfterSeconds"], "expiry")
+    s["pending"] = {"id": oid, "action": copy.deepcopy(action), "due": t + c["executionDelaySeconds"], "expires": exp, "options": opts}
+    s["receipts"].append({"id": oid, "t": t, "action": action["type"], "status": "SUBMITTED"})
+    if c["executionDelaySeconds"] == 0:
+        execute_pending(s, c, t)
+
+
+def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
+    m = s["market"]
+    p = m["ref"]["price"]
+    mid = bin_id(c, p)
+    step = 1.0 + c["binStepBps"] / 10000.0
+    flow_window = m.get("flowWindowSeconds") if _is_finite_num(m.get("flowWindowSeconds")) and m["flowWindowSeconds"] > 0 else None
+    step_seconds = c["forecastHorizonSeconds"] / c["forecastSteps"]
+    step_volume = (_finite(m["flowSol"], "forecast observed flow") * step_seconds / flow_window) if (flow_window and _is_finite_num(m.get("flowSol"))) else 0.0
+    g = classify(s, c)
+    vol = g["features"].get("volatility") or 0.02
+    amp = int(_clip(_js_round(vol / math.log(step)), 2, 8))
+    drift = 1 if g["regime"] == "UPTREND" else (-1 if g["regime"] == "DOWNTREND" else 0)
+    steps = c["forecastSteps"]
+    patterns = [
+        ("range", lambda i: _js_round(amp * math.sin(i * math.pi / 2.0))),
+        ("up", lambda i: i),
+        ("down", lambda i: -i),
+        ("whipsaw", lambda i: i if i < steps / 2.0 else -i),
+        ("stress", lambda i: -_js_round(i * amp / 2.0)),
+    ]
+    out = []
+    for j, (name, fn) in enumerate(patterns):
+        events_list: list[dict[str, Any]] = []
+        modeled_vol = 0.0
+        missing_liq = 0
+        crossed = 0
+        missing_crossed = 0
+        missing_ids: set[int] = set()
+        for i in range(1, steps + 1):
+            cur_offset = fn(i) + (drift * i if j == 0 else 0)
+            prev_offset = fn(i - 1) + (drift * (i - 1) if j == 0 else 0)
+            bid = mid + cur_offset
+            previous = mid + prev_offset
+            px = price(c, bid)
+            t = s["lastTime"] + c["forecastHorizonSeconds"] * i / steps
+            events_list.append(
+                {
+                    "type": "MARKET",
+                    "id": f"f{j}m{i}",
+                    "t": t,
+                    "pool": m["pool"],
+                    "references": [
+                        {"pool": "scenario-a", "price": px, "depth": max(10.0, m["ref"]["depth"] / 2.0), "availableAt": t},
+                        {"pool": "scenario-b", "price": px, "depth": max(10.0, m["ref"]["depth"] / 2.0), "availableAt": t},
+                    ],
+                    "exitDepth": m.get("exitDepth"),
+                    "tokenSafe": m.get("tokenSafe"),
+                    "holderShare": m.get("holderShare"),
+                    "holderOutflow": m.get("holderOutflow"),
+                    "buyImbalance": m.get("buyImbalance"),
+                    "flowSol": m.get("flowSol"),
+                    "flowWindowSeconds": flow_window,
+                    "paperTargetMode": m.get("paperTargetMode") is True,
+                    "targetReference": {
+                        "pool": m["pool"],
+                        "price": px,
+                        "depth": m.get("exitDepth"),
+                        "basis": "TARGET_BIN_SNAPSHOT",
+                        "observedAt": t,
+                        "availableAt": t,
+                    },
+                }
+            )
+            def _target_liq(k: int) -> float | None:
+                val = s["poolBins"].get(k)
+                if val is not None:
+                    return val
+                if m["pool"] == "DEMO_POOL" and m.get("syntheticFixture") is True:
+                    return 80.0
+                return None
+
+            ext = _target_liq(bid)
+            for k in range(min(previous, bid) + 1, max(previous, bid)):
+                crossed += 1
+                lv = _target_liq(k)
+                if not _is_finite_num(lv) or lv <= 0:
+                    missing_crossed += 1
+                    missing_ids.add(k)
+            if step_volume <= 0:
+                continue
+            if not _is_finite_num(ext) or ext <= 0:
+                missing_liq += 1
+                missing_ids.add(bid)
+                continue
+            qty = step_volume / px
+            side = "LP_SELL" if cur_offset >= prev_offset else "LP_BUY"
+            fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
+            events_list.append(
+                {
+                    "type": "SWAP",
+                    "id": f"f{j}s{i}",
+                    "t": t,
+                    "bin": bid,
+                    "side": side,
+                    "baseQty": qty,
+                    "externalLiquiditySol": ext,
+                    "mmFeeX": fee if side == "LP_BUY" else 0.0,
+                    "mmFeeY": (fee * px) if side == "LP_SELL" else 0.0,
+                }
+            )
+            modeled_vol += step_volume
+        out.append(
+            {
+                "name": name,
+                "events": events_list,
+                "volumeDiagnostic": {
+                    "flowWindowSeconds": flow_window,
+                    "projectedVolumeSol": step_volume * steps,
+                    "modeledVolumeSol": modeled_vol,
+                    "missingLiquiditySteps": missing_liq,
+                    "crossedBins": crossed,
+                    "missingCrossedBins": missing_crossed,
+                    "missingBinIds": sorted(missing_ids),
+                },
+            }
+        )
+    return out
+
+
+def empirical_forecast(
+    s: dict[str, Any],
+    c: dict[str, Any],
+    empirical_bin_paths: list[list[int]],
+    weights_override: list[float] | None = None,
+) -> list[dict[str, Any]]:
+    """O01 Ablation forecast using empirical Train bin-offset quantiles instead of synthetic 5-path."""
+    if not empirical_bin_paths:
+        return forecast(s, c)
+    m = s["market"]
+    p = m["ref"]["price"]
+    mid = bin_id(c, p)
+    flow_window = m.get("flowWindowSeconds") if _is_finite_num(m.get("flowWindowSeconds")) and m["flowWindowSeconds"] > 0 else None
+    step_seconds = c["forecastHorizonSeconds"] / c["forecastSteps"]
+    step_volume = (_finite(m["flowSol"], "forecast observed flow") * step_seconds / flow_window) if (flow_window and _is_finite_num(m.get("flowSol"))) else 0.0
+    steps = c["forecastSteps"]
+    out = []
+    for j, path in enumerate(empirical_bin_paths):
+        events_list: list[dict[str, Any]] = []
+        modeled_vol = 0.0
+        for i in range(1, steps + 1):
+            cur_off = path[min(i - 1, len(path) - 1)]
+            prev_off = 0 if i == 1 else path[min(i - 2, len(path) - 1)]
+            bid = mid + cur_off
+            px = price(c, bid)
+            t = s["lastTime"] + c["forecastHorizonSeconds"] * i / steps
+            events_list.append(
+                {
+                    "type": "MARKET",
+                    "id": f"e{j}m{i}",
+                    "t": t,
+                    "pool": m["pool"],
+                    "references": [],
+                    "exitDepth": m.get("exitDepth"),
+                    "tokenSafe": m.get("tokenSafe"),
+                    "holderShare": m.get("holderShare"),
+                    "holderOutflow": m.get("holderOutflow"),
+                    "buyImbalance": m.get("buyImbalance"),
+                    "flowSol": m.get("flowSol"),
+                    "flowWindowSeconds": flow_window,
+                    "paperTargetMode": True,
+                    "targetReference": {
+                        "pool": m["pool"],
+                        "price": px,
+                        "depth": m.get("exitDepth"),
+                        "basis": "TARGET_BIN_SNAPSHOT",
+                        "observedAt": t,
+                        "availableAt": t,
+                    },
+                }
+            )
+            ext = s["poolBins"].get(bid)
+            if step_volume > 0 and _is_finite_num(ext) and ext > 0:
+                qty = step_volume / px
+                side = "LP_SELL" if cur_off >= prev_off else "LP_BUY"
+                fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
+                events_list.append(
+                    {
+                        "type": "SWAP",
+                        "id": f"e{j}s{i}",
+                        "t": t,
+                        "bin": bid,
+                        "side": side,
+                        "baseQty": qty,
+                        "externalLiquiditySol": ext,
+                        "mmFeeX": fee if side == "LP_BUY" else 0.0,
+                        "mmFeeY": (fee * px) if side == "LP_SELL" else 0.0,
+                    }
+                )
+                modeled_vol += step_volume
+        w = weights_override[j] if weights_override else 1.0 / len(empirical_bin_paths)
+        out.append({"name": f"emp_{j}", "weight": w, "events": events_list, "volumeDiagnostic": {"flowWindowSeconds": flow_window, "modeledVolumeSol": modeled_vol}})
+    return out
+
+
+def evaluate(
+    s: dict[str, Any],
+    c: dict[str, Any],
+    action: dict[str, Any],
+    scenarios: list[dict[str, Any]],
+    mapped_start: dict[str, Any] | None = None,
+    pre_filter: Callable[[list[dict[str, Any]]], str | None] | None = None,
+) -> dict[str, Any]:
+    try:
+        if not fresh(s, c):
+            raise ValueError("REFERENCE_UNAVAILABLE_OR_STALE")
+        if not scenarios or any(not v.get("events") for v in scenarios):
+            raise ValueError("SCENARIO_SAMPLE_EMPTY")
+        p = s["market"]["ref"]["price"]
+        base = nav(s, p)
+        if not math.isfinite(base) or base <= 0:
+            raise ValueError("SCENARIO_BASE_INVALID")
+
+        start = _clone_state_for_sim(mapped_start if mapped_start is not None else s, history_keep=c["regimeLookback"])
+        start["pending"] = None
+        if mapped_start is None:
+            apply_action(start, c, action, s["lastTime"])
+
+        g = classify(start, c)
+        rr = risk(start, c, p)
+        if action["type"] in ("OPEN", "ADD", "REPOSITION"):
+            if not start["bins"]:
+                raise ValueError("EMPTY_DEPLOYMENT")
+            if not s["market"].get("paperTargetMode") and any(
+                v.get("volumeDiagnostic") and (not v["volumeDiagnostic"].get("flowWindowSeconds") or v["volumeDiagnostic"].get("modeledVolumeSol", 0) <= 0)
+                for v in scenarios
+            ):
+                raise ValueError("FORECAST_VOLUME_EVIDENCE_UNAVAILABLE")
+            if not s["market"].get("paperTargetMode") and any(
+                v.get("volumeDiagnostic") and (v["volumeDiagnostic"].get("missingLiquiditySteps", 0) > 0 or v["volumeDiagnostic"].get("missingCrossedBins", 0) > 0)
+                for v in scenarios
+            ):
+                raise ValueError("FORECAST_LIQUIDITY_COVERAGE_INCOMPLETE")
+            if start["turnover"] + start["rebalanceTurnover"] > c["maxTurnoverSol"] or start["rebalances"] > c["maxRebalances"]:
+                raise ValueError("REBALANCE_BUDGET")
+            if not market_admission(g):
+                raise ValueError("MARKET_ADMISSION")
+            if "TOXIC_BID" in g["flags"] and sum(b["y"] for b in start["bins"]) > EPS:
+                raise ValueError("TOXIC_BID")
+            if "TOXIC_ASK" in g["flags"] and sum(b["x"] for b in start["bins"]) > EPS:
+                raise ValueError("TOXIC_ASK")
+        if rr["violations"]:
+            raise ValueError(",".join(rr["violations"]))
+        if pre_filter is not None and action["type"] in ("OPEN", "ADD", "REPOSITION"):
+            err = pre_filter(start["bins"])
+            if err is not None:
+                raise ValueError(err)
+
+        out = []
+        for sc in scenarios:
+            sim = _clone_state_for_sim(start if mapped_start is not None else s, history_keep=c["regimeLookback"])
+            sim["pending"] = None
+            sim["seen"] = set()
+            sim["lastTime"] = s["lastTime"]
+            sim["quality"] = []
+            if mapped_start is None and action["type"] not in ("HOLD", "NO_LP"):
+                submit(sim, c, action, s["lastTime"])
+            min_nav = base
+            peak_nav = base
+            max_dd = 0.0
+            unobserved = 0
+
+            def _observe() -> None:
+                nonlocal min_nav, peak_nav, max_dd, unobserved
+                if not fresh(sim, c):
+                    unobserved += 1
+                    return
+                px = sim["market"]["ref"]["price"]
+                v = nav(sim, px)
+                min_nav = min(min_nav, v)
+                peak_nav = max(peak_nav, v)
+                max_dd = max(max_dd, peak_nav - v)
+
+            _observe()
+            for e in sc["events"]:
+                event(sim, c, e, record_risk=False)
+                _observe()
+                if sim.get("pending") is not None:
+                    before_p = sim["pending"]
+                    execute_pending(sim, c, e["t"], record_curve=False)
+                    if sim.get("pending") is not before_p:
+                        _observe()
+
+            if sim.get("pending") or any(
+                r.get("status") in ("REJECTED", "FAILED", "EXPIRED", "PARTIAL")
+                for r in sim["receipts"][len(s["receipts"]) :]
+            ):
+                raise ValueError("SCENARIO_EXECUTION_UNAVAILABLE")
+            if not fresh(sim, c):
+                raise ValueError("SCENARIO_END_REFERENCE_UNAVAILABLE")
+            if unobserved:
+                raise ValueError("SCENARIO_PATH_REFERENCE_UNAVAILABLE")
+            end = report_at(sim, sim["market"]["ref"]["price"])
+            before = report_at(s, sim["market"]["ref"]["price"])
+            if any(q.get("reason") == "FROZEN_PATH_SHARE_LIMIT" for q in sim["quality"]):
+                raise ValueError("FROZEN_PATH_SHARE_LIMIT")
+            out.append(
+                {
+                    "name": sc["name"],
+                    "incrementalAlpha": end["alpha"] - before["alpha"],
+                    "pnl": end["nav"] - base,
+                    "loss": max(0.0, base - min_nav),
+                    "terminalLoss": max(0.0, base - end["nav"]),
+                    "ratio": end["ratio"],
+                    "fee": end["fee"] - before["fee"],
+                    "cost": end["cost"] - before["cost"],
+                }
+            )
+
+        mean = lambda fn: sum(fn(a) for a in out) / len(out)
+        tail = cvar([a["loss"] for a in out], c["beta"])
+        term_cvar = cvar([a["terminalLoss"] for a in out], c["beta"])
+        utility = mean(lambda a: a["incrementalAlpha"]) - c["lambda"] * tail - c["kappaSol"] * mean(
+            lambda a: (a["ratio"] - c["targetRatio"]) ** 2
+        )
+        return {
+            "action": action,
+            "feasible": True,
+            "utility": utility,
+            "expectedPnl": mean(lambda a: a["pnl"]),
+            "expectedAlpha": mean(lambda a: a["incrementalAlpha"]),
+            "expectedFee": mean(lambda a: a["fee"]),
+            "expectedOperationCost": mean(lambda a: a["cost"]),
+            "cvar": tail,
+            "terminalCvar": term_cvar,
+            "allocation": copy.deepcopy(start["bins"]),
+            "scenarios": out,
+            "risk": rr,
+        }
+    except Exception as err:
+        return {"action": action, "feasible": False, "reason": str(err)}
+
+
+def compare_with_hold(candidate: dict[str, Any], hold: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
+    if (
+        not candidate.get("feasible")
+        or not hold.get("feasible")
+        or len(candidate.get("scenarios", [])) == 0
+        or len(candidate.get("scenarios", [])) != len(hold.get("scenarios", []))
+    ):
+        return {"status": "HOLD_COMPARISON_UNAVAILABLE", "eligible": False}
+    rows = []
+    for x, h in zip(candidate["scenarios"], hold["scenarios"]):
+        if x["name"] != h["name"]:
+            return {"status": "HOLD_COMPARISON_UNAVAILABLE", "eligible": False}
+        rows.append(
+            {
+                "name": x["name"],
+                "netPnlDeltaSol": x["pnl"] - h["pnl"],
+                "operationCostDeltaSol": x["cost"] - h["cost"],
+                "feeDeltaSol": x["fee"] - h["fee"],
+            }
+        )
+    net = sum(r["netPnlDeltaSol"] for r in rows) / len(rows)
+    utility_delta = candidate["utility"] - hold["utility"]
+    margin = c["minImprovementSol"] + c["uncertaintySol"]
+    return {
+        "status": "MATCHED_SYNTHETIC_HOLD_COMPARISON",
+        "eligible": net > EPS and utility_delta > margin,
+        "netPnlDeltaSol": net,
+        "utilityDelta": utility_delta,
+        "requiredUtilityMarginSol": margin,
+    }
+
+
+def candidate_plans(s: dict[str, Any], c: dict[str, Any], mode: str = "adaptive", allow_acquire_sol: bool = True) -> list[dict[str, Any]]:
+    g = classify(s, c)
+    is_open = len(s["bins"]) > 0
+    plans: list[dict[str, Any]] = [{"type": "HOLD" if is_open else "NO_LP"}]
+    if is_open:
+        plans.append({"type": "REDUCE", "fraction": 0.5})
+        plans.append({"type": "REMOVE_AND_HOLD"})
+    if s.get("allowDispose") and balances(s)["x"] > EPS:
+        plans.append({"type": "REMOVE_AND_DISPOSE"})
+    shapes = ("spot", "curve", "bid_ask", "hybrid", "asymmetric") if mode == "adaptive" else ("asymmetric" if mode == "asymmetric" else mode,)
+    widths = (2, 4, 8) if mode == "adaptive" else (4,)
+    sizes = (0.5, 1.0) if mode == "adaptive" else (1.0,)
+    for shape in shapes:
+        for width in widths:
+            for size in sizes:
+                is_asym = shape == "asymmetric"
+                spec = {
+                    "shape": "hybrid" if is_asym else shape,
+                    "width": width,
+                    "bidFraction": 0.0 if (g["regime"] == "DOWNTREND" or "TOXIC_BID" in g["flags"]) else size,
+                    "askFraction": 0.0 if "TOXIC_ASK" in g["flags"] else (0.25 * size if is_asym and g["regime"] == "UPTREND" else 0.7 * size),
+                    "active": 0.2 if shape == "curve" else (0.1 if shape == "spot" else 0.0),
+                    "alphaBid": 0.75 if is_asym else 0.5,
+                    "alphaAsk": 0.25 if is_asym else 0.5,
+                    "skewBid": -1.0 if is_asym else 0.0,
+                    "skewAsk": 1.0 if is_asym else 0.0,
+                }
+                action = {"type": "REPOSITION" if is_open else "OPEN", "label": shape, "spec": spec}
+                plans.append(action)
+                if allow_acquire_sol and not is_open and balances(s)["x"] < EPS and s["wallet"]["y"] > c["minSolReserve"]:
+                    plans.append({**action, "acquireSol": (s["wallet"]["y"] - c["minSolReserve"]) * 0.25, "label": f"{shape}+initial_inventory"})
+    if mode == "adaptive":
+        for a in (0.0, 0.25, 0.5, 0.75, 1.0):
+            for b in (0.0, 0.25, 0.5, 0.75, 1.0):
+                plans.append(
+                    {
+                        "type": "REPOSITION" if is_open else "OPEN",
+                        "label": "hybrid_grid",
+                        "spec": {
+                            "shape": "hybrid",
+                            "width": 4,
+                            "bidFraction": 0.0 if (g["regime"] == "DOWNTREND" or "TOXIC_BID" in g["flags"]) else 0.5,
+                            "askFraction": 0.0 if "TOXIC_ASK" in g["flags"] else 0.5,
+                            "alphaBid": a,
+                            "alphaAsk": b,
+                            "active": 0.0,
+                        },
+                    }
+                )
+    return plans
+
+
+def select_by_utility(
+    rows: list[dict[str, Any]],
+    base: dict[str, Any] | None,
+    c: dict[str, Any],
+    score_key: str = "utility",
+    require_baseline: bool = True,
+) -> dict[str, Any] | None:
+    def _valid(r: dict[str, Any] | None) -> bool:
+        return bool(r and r.get("feasible") is True and isinstance(r.get(score_key), (int, float)) and math.isfinite(r[score_key]))
+
+    baseline = base if _valid(base) else None
+    if require_baseline and not baseline:
+        return None
+    ranked = sorted([r for r in rows if r is not base and _valid(r)], key=lambda x: x[score_key], reverse=True)
+    best = ranked[0] if ranked else None
+    if not baseline:
+        return best
+    if best and best[score_key] - baseline[score_key] > c["minImprovementSol"] + c["uncertaintySol"]:
+        return best
+    return baseline
+
+
+def decide(
+    s: dict[str, Any],
+    c: dict[str, Any],
+    mode: str = "adaptive",
+    allow_acquire_sol: bool = True,
+    forecast_fn: Callable[[dict[str, Any], dict[str, Any]], list[dict[str, Any]]] | None = None,
+    allocation_filter: Callable[[dict[str, Any]], str | None] | None = None,
+    skip_reposition_on_cooldown: bool = False,
+) -> dict[str, Any]:
+    if not fresh(s, c):
+        return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "UNKNOWN_REFERENCE", "candidates": [], "regime": "UNKNOWN"}
+    g = classify(s, c)
+    p = s["market"]["ref"]["price"]
+    r = risk(s, c, p)
+    if g["regime"] == "UNKNOWN" and not r["violations"] and "HOLDER_CONCENTRATION" not in g["flags"]:
+        return {"action": {"type": "HOLD" if s["bins"] else "NO_LP"}, "reason": "WARMUP_OR_INSUFFICIENT_FEATURES", "regime": g["regime"], "risk": r, "candidates": []}
+    if not market_admission(g):
+        return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "MARKET_GATE", "regime": g["regime"], "risk": r, "candidates": []}
+    sc = (forecast_fn or forecast)(s, c)
+    plans = candidate_plans(s, c, mode, allow_acquire_sol=allow_acquire_sol)
+    reposition_blocked = bool(
+        s["bins"]
+        and (
+            s["market"]["t"] - s["lastActionTime"] < c["cooldownSeconds"]
+            or s["rebalances"] >= c["maxRebalances"]
+            or s["turnover"] + s["rebalanceTurnover"] >= c["maxTurnoverSol"]
+        )
+    )
+    if skip_reposition_on_cooldown and reposition_blocked:
+        plans = [a for a in plans if a["type"] != "REPOSITION"]
+    pre_fn = (lambda bins: allocation_filter({"allocation": bins})) if allocation_filter is not None else None
+    results = [evaluate(s, c, a, sc, pre_filter=pre_fn) for a in plans]
+    base = results[0]
+    for row in results:
+        if row["action"]["type"] == "REPOSITION" and row.get("feasible"):
+            hc = compare_with_hold(row, base, c)
+            row["holdComparison"] = hc
+            if not hc["eligible"]:
+                row["feasible"] = False
+                row["reason"] = "REPOSITION_NET_ADVANTAGE_NOT_ESTABLISHED"
+    feasible = sorted([a for a in results if a.get("feasible")], key=lambda x: x["utility"], reverse=True)
+    if not s["bins"] and not (base and base.get("feasible")):
+        return {"action": {"type": "NO_LP"}, "reason": "BASELINE_UNAVAILABLE_NO_DEPLOYMENT", "regime": g["regime"], "risk": r, "candidates": results}
+    if not feasible:
+        return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "RISK_BLOCKED", "regime": g["regime"], "risk": r, "candidates": results}
+    eff_c = {**c, "uncertaintySol": reference_uncertainty(s, c)}
+    best = select_by_utility(results, base, eff_c, require_baseline=not s["bins"])
+    if best["action"]["type"] == "REPOSITION" and (
+        s["market"]["t"] - s["lastActionTime"] < c["cooldownSeconds"]
+        or s["rebalances"] >= c["maxRebalances"]
+        or s["turnover"] + s["rebalanceTurnover"] >= c["maxTurnoverSol"]
+    ):
+        if base and base.get("feasible"):
+            best = base
+        else:
+            best = next((v for v in feasible if v["action"]["type"] != "REPOSITION"), {"action": {"type": "REMOVE_AND_HOLD"}, "feasible": False, "reason": "REBALANCE_BUDGET"})
+    return {
+        "action": best["action"],
+        "reason": "BASELINE_WINS_OR_MARGIN" if best is base else "MAX_FEASIBLE_UTILITY",
+        "regime": g["regime"],
+        "risk": r,
+        "selected": best,
+        "candidates": results,
+    }
+
+
+@dataclass
+class ReplayResult:
+    mode: str
+    config: dict[str, Any]
+    initial_nav_y: float
+    final_nav_y: float
+    final_hodl_y: float
+    net_alpha_y: float
+    net_alpha_pct: float
+    net_pnl_y: float
+    net_pnl_pct: float
+    gross_fee_y: float
+    cost_y: float
+    il_inventory_y: float
+    max_drawdown_pct: float
+    max_drawdown_y: float
+    rebalances: int
+    entries: int
+    time_in_range_pct: float
+    active_lp_pct: float
+    risk_breaches: int
+    score: float
+    action_counts: dict[str, int] = field(default_factory=dict)
+    rejection_counts: dict[str, int] = field(default_factory=dict)
+    regime_counts: dict[str, int] = field(default_factory=dict)
+    step_logs: list[dict[str, Any]] = field(default_factory=list)
+    forecast_vs_realized_fees: list[tuple[float, float]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def replay_segment_exact(
+    segment: PoolSegment,
+    cfg_overrides: dict[str, Any] | None = None,
+    mode: str = "adaptive",
+    initial_quote_y: float = 10.0,
+    entry: str = "holding",
+    forecast_fn: Callable[[dict[str, Any], dict[str, Any]], list[dict[str, Any]]] | None = None,
+    record_steps: bool = True,
+) -> ReplayResult:
+    """Exact integer-precision observed-share Paper replay over a real PoolSegment."""
+    snaps = [s for s in segment.snapshots if s.price_human is not None and s.price_human > 0]
+    if len(snaps) < 2:
+        raise ValueError("SEGMENT_TOO_SHORT")
+
+    first = snaps[0]
+    p0 = float(first.price_human)
+    dx, dy = segment.decimals_x, segment.decimals_y
+    anchor = segment.anchor_price
+    base_cfg: dict[str, Any] = {
+        "binStepBps": segment.bin_step,
+        "anchorPrice": anchor,
+        "maxInventoryTokens": max(200000.0, (initial_quote_y * 10.0) / p0),
+        "maxLossSol": max(6.0, initial_quote_y * 0.8),
+        "maxTurnoverSol": max(30.0, initial_quote_y * 4.0),
+        "minSolReserve": min(1.0, initial_quote_y * 0.1),
+    }
+    if cfg_overrides:
+        base_cfg.update(cfg_overrides)
+    c = config(base_cfg)
+
+    if entry == "holding":
+        init_y_raw = scaled_float(initial_quote_y * 0.5, dy)
+        init_x_raw = scaled_float((initial_quote_y * 0.5) / p0, dx)
+    elif entry == "sol":
+        init_y_raw = scaled_float(initial_quote_y, dy)
+        init_x_raw = 0
+    else:
+        raise ValueError(f"UNSUPPORTED_ENTRY:{entry}")
+
+    init_nav = raw_to_human(init_y_raw, dy) + raw_to_human(init_x_raw, dx) * p0
+    ledger = PaperLedger(
+        decimals_x=dx,
+        decimals_y=dy,
+        wallet_x_raw=init_x_raw,
+        wallet_y_raw=init_y_raw,
+        baseline_x_raw=init_x_raw,
+        baseline_y_raw=init_y_raw,
+        initial_nav_y=init_nav,
+    )
+
+    model_req = {
+        "entry": "holding" if init_x_raw > 0 else "sol",
+        "meme": raw_to_human(init_x_raw, dx),
+        "sol": raw_to_human(init_y_raw, dy),
+        "initialPrice": p0,
+        "pool": segment.pool,
+        "goal": "balanced",
+        "allowDispose": False,
+    }
+    model = new_state(model_req, c)
+
+    action_counts: Counter[str] = Counter()
+    rejection_counts: Counter[str] = Counter()
+    regime_counts: Counter[str] = Counter()
+    step_logs: list[dict[str, Any]] = []
+    in_range_steps = 0
+    active_lp_steps = 0
+    risk_breaches = 0
+    static_attempted = False
+    pending_intent: dict[str, Any] | None = None
+    forecast_vs_realized: list[tuple[float, float]] = []
+    open_forecast_queue: list[tuple[int, float, float]] = []  # (due_t, predicted_fee_y, base_gross_fee_y)
+
+    prev_snap = first
+    for idx, snap in enumerate(snaps):
+        p = float(snap.price_human)
+        if idx > 0:
+            ledger.update_on_snapshot(prev_snap.bins, snap.bins)
+
+        marks = ledger.mark_values(p)
+        if ledger.is_open:
+            active_lp_steps += 1
+            held_ids = [bid for bid, _ in ledger.shares]
+            if min(held_ids) <= snap.active_id <= max(held_ids):
+                in_range_steps += 1
+
+        step_cfg = dict(c)
+        if snap.fee_bps is not None:
+            step_cfg["feeBps"] = min(9999.0, float(snap.fee_bps))
+        if snap.protocol_share is not None:
+            step_cfg["protocolShare"] = min(1.0, max(0.0, float(snap.protocol_share)))
+
+        # Sync JS-equivalent model state to exact PaperLedger balances
+        model["wallet"] = {
+            "x": raw_to_human(ledger.wallet_x_raw, dx),
+            "y": raw_to_human(ledger.wallet_y_raw, dy),
+        }
+        model["pendingFees"] = {
+            "x": raw_to_human(ledger.pending_fee_x_raw, dx),
+            "y": raw_to_human(ledger.pending_fee_y_raw, dy),
+        }
+        model["claimed"] = {
+            "x": raw_to_human(ledger.claimed_fee_x_raw, dx),
+            "y": raw_to_human(ledger.claimed_fee_y_raw, dy),
+        }
+        model["feesEarned"] = {
+            "x": model["claimed"]["x"] + model["pendingFees"]["x"],
+            "y": model["claimed"]["y"] + model["pendingFees"]["y"],
+        }
+        model["cost"] = raw_to_human(ledger.cost_y_raw, dy)
+        model["rebalanceTurnover"] = raw_to_human(ledger.turnover_y_raw, dy)
+        model["rebalances"] = ledger.rebalances
+        model["lastActionTime"] = ledger.last_action_time
+        model["bins"] = []
+        for bid, share in ledger.shares:
+            b = snap.bins.get(bid)
+            if b and b.liquidity_supply_raw > 0:
+                bx = raw_to_human(share * b.amount_x_raw // b.liquidity_supply_raw, dx)
+                by = raw_to_human(share * b.amount_y_raw // b.liquidity_supply_raw, dy)
+                model["bins"].append({"id": bid, "x": bx, "y": by, "liquidity": bx * price(step_cfg, bid) + by})
+        model["status"] = "OPEN" if model["bins"] else "FLAT"
+        model["poolBins"] = {
+            bid: raw_to_human(b.amount_x_raw, dx) * price(step_cfg, bid) + raw_to_human(b.amount_y_raw, dy)
+            for bid, b in snap.bins.items()
+            if (b.amount_x_raw + b.amount_y_raw) > 0
+        }
+        mkt_evt = {
+            "type": "MARKET",
+            "id": f"snap:{snap.slot}",
+            "t": snap.t,
+            "pool": snap.pool,
+            "references": [],
+            "paperTargetMode": True,
+            "targetReference": {
+                "pool": snap.pool,
+                "price": p,
+                "depth": snap.exit_depth_y if snap.exit_depth_y is not None else 0.0,
+                "basis": "TARGET_BIN_SNAPSHOT",
+                "observedAt": snap.t,
+                "availableAt": snap.t,
+            },
+            "exitDepth": snap.exit_depth_y,
+            "tokenSafe": None,
+            "holderShare": None,
+            "holderOutflow": None,
+            "buyImbalance": snap.buy_imbalance,
+            "flowSol": snap.flow_y,
+            "flowWindowSeconds": snap.flow_window_seconds,
+        }
+        ref = reference(mkt_evt, step_cfg)
+        model["market"] = {**mkt_evt, "ref": ref}
+        model["lastTime"] = snap.t
+        if ref["valid"]:
+            model["history"].append(model["market"])
+            if len(model["history"]) > step_cfg["regimeLookback"] + 4:
+                model["history"] = model["history"][-step_cfg["regimeLookback"] :]
+
+        # Resolve matured fee forecasts
+        still_waiting = []
+        for due_t, pred_fee, base_fee in open_forecast_queue:
+            if snap.t >= due_t:
+                forecast_vs_realized.append((pred_fee, marks["gross_fee_y"] - base_fee))
+            else:
+                still_waiting.append((due_t, pred_fee, base_fee))
+        open_forecast_queue = still_waiting
+
+        g = classify(model, step_cfg)
+        regime_counts[g["regime"]] += 1
+        rr = risk(model, step_cfg, p)
+        if rr["violations"]:
+            risk_breaches += 1
+
+        if mode == "no_lp":
+            action_counts["NO_LP"] += 1
+            if record_steps:
+                step_logs.append({"t": snap.t, "slot": snap.slot, "price": p, "regime": g["regime"], "action": "NO_LP", **marks})
+            prev_snap = snap
+            continue
+
+        # Preflight integer-share mapping filter for adaptive/static candidates
+        def _check_alloc(row: dict[str, Any]) -> str | None:
+            alloc = row.get("allocation") or []
+            if not alloc:
+                return "EMPTY_DEPLOYMENT"
+            try:
+                map_human_bins_to_shares(
+                    bins_map=snap.bins,
+                    active_id=snap.active_id,
+                    planned_bins=alloc,
+                    decimals_x=dx,
+                    decimals_y=dy,
+                    wallet_x_raw=ledger.wallet_x_raw if not ledger.is_open else ledger.wallet_x_raw + ledger.principal_x_raw + ledger.pending_fee_x_raw,
+                    wallet_y_raw=ledger.wallet_y_raw if not ledger.is_open else ledger.wallet_y_raw + ledger.principal_y_raw + ledger.pending_fee_y_raw,
+                    min_quote_reserve=step_cfg["minSolReserve"],
+                    operation_cost_quote=step_cfg["operationCostSol"],
+                    max_bin_share=step_cfg["maxBinShare"],
+                )
+                return None
+            except LedgerError as exc:
+                return str(exc)
+
+        chosen_action: dict[str, Any] = {"type": "HOLD" if ledger.is_open else "NO_LP"}
+        chosen_reason = "DEFAULT"
+        selected_pred_fee = None
+
+        if mode in ("spot", "curve", "bid_ask"):
+            if not static_attempted and not ledger.is_open and market_admission(g):
+                static_attempted = True
+                # Static control uses observed one-sided bins (active=0) matching fixedPaperReport
+                spec = {
+                    "shape": mode,
+                    "width": 4,
+                    "bidFraction": 0.5,
+                    "askFraction": 0.7,
+                    "active": 0.0,
+                    "alphaBid": 0.5,
+                    "alphaAsk": 0.5,
+                    "skewBid": 0.0,
+                    "skewAsk": 0.0,
+                }
+                cand = {"type": "OPEN", "label": f"static_{mode}", "spec": spec}
+                ev = evaluate(model, step_cfg, cand, (forecast_fn or forecast)(model, step_cfg))
+                if ev.get("feasible"):
+                    err = _check_alloc(ev)
+                    if err is None:
+                        try:
+                            ledger.apply_action(
+                                action_type="OPEN",
+                                curr_bins=snap.bins,
+                                active_id=snap.active_id,
+                                price_q64_raw=snap.bins[snap.active_id].price_q64_raw,
+                                t=snap.t,
+                                operation_cost_quote=step_cfg["operationCostSol"],
+                                min_quote_reserve=step_cfg["minSolReserve"],
+                                max_bin_share=step_cfg["maxBinShare"],
+                                max_rebalances=step_cfg["maxRebalances"],
+                                max_turnover_y=step_cfg["maxTurnoverSol"],
+                                planned_bins=ev["allocation"],
+                            )
+                            chosen_action = cand
+                            chosen_reason = "FIXED_BENCHMARK_OPEN"
+                        except LedgerError as exc:
+                            rejection_counts[str(exc)] += 1
+                            chosen_reason = str(exc)
+                    else:
+                        rejection_counts[err] += 1
+                        chosen_reason = err
+                else:
+                    rejection_counts[str(ev.get("reason", "STATIC_BLOCKED"))] += 1
+                    chosen_reason = str(ev.get("reason", "STATIC_BLOCKED"))
+        else:
+            # Adaptive mode with Paper intent delay revalidation
+            emergency = g["regime"] == "STRESS" or "HOLDER_CONCENTRATION" in g["flags"] or len(rr["violations"]) > 0
+            if emergency and ledger.is_open:
+                pending_intent = None
+                try:
+                    ledger.apply_action(
+                        action_type="REMOVE_AND_HOLD",
+                        curr_bins=snap.bins,
+                        active_id=snap.active_id,
+                        price_q64_raw=snap.bins[snap.active_id].price_q64_raw,
+                        t=snap.t,
+                        operation_cost_quote=step_cfg["operationCostSol"],
+                        min_quote_reserve=step_cfg["minSolReserve"],
+                        max_bin_share=step_cfg["maxBinShare"],
+                        max_rebalances=step_cfg["maxRebalances"],
+                        max_turnover_y=step_cfg["maxTurnoverSol"],
+                    )
+                    chosen_action = {"type": "REMOVE_AND_HOLD"}
+                    chosen_reason = "HARD_RISK_OVERRIDE"
+                except LedgerError as exc:
+                    rejection_counts[str(exc)] += 1
+            else:
+                dec = decide(
+                    model,
+                    step_cfg,
+                    mode="adaptive",
+                    allow_acquire_sol=False,
+                    forecast_fn=forecast_fn,
+                    allocation_filter=_check_alloc,
+                    skip_reposition_on_cooldown=True,
+                )
+                chosen_reason = str(dec.get("reason", ""))
+                for cand in dec.get("candidates", []):
+                    if not cand.get("feasible") and cand.get("reason"):
+                        rejection_counts[str(cand["reason"])] += 1
+
+                act = dec["action"]
+                atype = act["type"]
+                if atype in ("OPEN", "REPOSITION", "REDUCE", "REMOVE_AND_HOLD"):
+                    delay = step_cfg["executionDelaySeconds"]
+                    if delay <= 0 or (
+                        pending_intent is not None
+                        and pending_intent["type"] == atype
+                        and snap.slot > pending_intent["slot"]
+                        and snap.t >= pending_intent["t"] + delay
+                    ):
+                        pending_intent = None
+                        sel = dec.get("selected") or {}
+                        selected_pred_fee = sel.get("expectedFee")
+                        try:
+                            ledger.apply_action(
+                                action_type=atype,
+                                curr_bins=snap.bins,
+                                active_id=snap.active_id,
+                                price_q64_raw=snap.bins[snap.active_id].price_q64_raw,
+                                t=snap.t,
+                                operation_cost_quote=step_cfg["operationCostSol"],
+                                min_quote_reserve=step_cfg["minSolReserve"],
+                                max_bin_share=step_cfg["maxBinShare"],
+                                max_rebalances=step_cfg["maxRebalances"],
+                                max_turnover_y=step_cfg["maxTurnoverSol"],
+                                planned_bins=sel.get("allocation"),
+                                reduce_fraction=float(act.get("fraction", 0.5)),
+                            )
+                            chosen_action = act
+                            if selected_pred_fee is not None and atype in ("OPEN", "REPOSITION"):
+                                open_forecast_queue.append(
+                                    (snap.t + int(step_cfg["forecastHorizonSeconds"]), float(selected_pred_fee), marks["gross_fee_y"])
+                                )
+                        except LedgerError as exc:
+                            rejection_counts[str(exc)] += 1
+                            chosen_reason = str(exc)
+                    else:
+                        if pending_intent is None or pending_intent["type"] != atype or snap.t - pending_intent["t"] > 600:
+                            pending_intent = {"type": atype, "slot": snap.slot, "t": snap.t}
+                        chosen_action = {"type": "HOLD" if ledger.is_open else "NO_LP"}
+                        chosen_reason = "PAPER_ADAPTIVE_INTENT_PENDING"
+                else:
+                    pending_intent = None
+                    chosen_action = act
+
+        action_counts[chosen_action["type"]] += 1
+        if record_steps:
+            step_logs.append(
+                {
+                    "t": snap.t,
+                    "slot": snap.slot,
+                    "activeId": snap.active_id,
+                    "price": p,
+                    "regime": g["regime"],
+                    "action": chosen_action["type"],
+                    "reason": chosen_reason,
+                    **marks,
+                }
+            )
+        prev_snap = snap
+
+    final_marks = ledger.mark_values(float(snaps[-1].price_human))
+    n_steps = len(snaps)
+    net_alpha_pct = (final_marks["alpha_y"] / init_nav * 100.0) if init_nav > 1e-12 else 0.0
+    net_pnl_pct = (final_marks["pnl_y"] / init_nav * 100.0) if init_nav > 1e-12 else 0.0
+    dd_pct = ledger.max_drawdown_pct * 100.0
+    score = net_alpha_pct - 0.5 * dd_pct - 0.5 * risk_breaches
+    return ReplayResult(
+        mode=mode,
+        config=c,
+        initial_nav_y=init_nav,
+        final_nav_y=final_marks["nav_y"],
+        final_hodl_y=final_marks["hodl_y"],
+        net_alpha_y=final_marks["alpha_y"],
+        net_alpha_pct=net_alpha_pct,
+        net_pnl_y=final_marks["pnl_y"],
+        net_pnl_pct=net_pnl_pct,
+        gross_fee_y=final_marks["gross_fee_y"],
+        cost_y=final_marks["cost_y"],
+        il_inventory_y=final_marks["il_inventory_y"],
+        max_drawdown_pct=dd_pct,
+        max_drawdown_y=ledger.max_drawdown_y,
+        rebalances=ledger.rebalances,
+        entries=ledger.entries,
+        time_in_range_pct=(in_range_steps / n_steps * 100.0) if n_steps else 0.0,
+        active_lp_pct=(active_lp_steps / n_steps * 100.0) if n_steps else 0.0,
+        risk_breaches=risk_breaches,
+        score=score,
+        action_counts=dict(action_counts),
+        rejection_counts=dict(rejection_counts),
+        regime_counts=dict(regime_counts),
+        step_logs=step_logs,
+        forecast_vs_realized_fees=forecast_vs_realized,
+        warnings=ledger.warnings,
+    )

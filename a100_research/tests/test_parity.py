@@ -1,0 +1,269 @@
+"""Exact numerical parity tests against Node.js research/engine.mjs, integer.mjs, and Paper cores."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import unittest
+
+from a100_research.engine import (
+    bid_cap,
+    classify,
+    config,
+    decide,
+    evaluate,
+    forecast,
+    new_state,
+    plan_bins,
+    reference,
+    risk,
+    weights,
+)
+from a100_research.ledger import (
+    checkpoint_fees,
+    fee_rate_from_state,
+    interval_fees,
+    principal_for_shares,
+    proportional_share,
+    scaled_float,
+)
+from a100_research.warehouse import BinState
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_node(script: str) -> dict:
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Node exited {proc.returncode}: {proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+class JsParityTests(unittest.TestCase):
+    def test_integer_kernel_and_paper_ledger_exact_parity(self) -> None:
+        js_out = _run_node(
+            """
+import {IntegerKernel as K} from './research/integer.mjs';
+import {scaledFloat} from './research/live/allocation-diagnostic.mjs';
+import {proportionalShare, principalForShares} from './research/live/paper-share-core.mjs';
+import {checkpointFees, intervalFees} from './research/live/paper-fee-core.mjs';
+
+const Q = 1n << 64n;
+const feeRes = K.feeRate({
+  binStep: '100',
+  baseFactor: '10000',
+  baseFeePowerFactor: '0',
+  variableFeeControl: '40000',
+  volatilityAccumulator: '120',
+  protocolShare: '500'
+});
+
+const sf1 = scaledFloat(0.123456789, 9);
+const sf2 = scaledFloat(0.002, 9, true);
+
+const binBefore = {
+  binId: -1,
+  version: 2,
+  amountXRaw: '0',
+  amountYRaw: '25000000000',
+  priceQ64Raw: String(Q / 1000n),
+  liquiditySupplyRaw: String(500n * Q),
+  feeXPerTokenRaw: String(10n * Q),
+  feeYPerTokenRaw: String(20n * Q),
+  openOrderAmountRaw: null,
+  totalProcessingOrderAmountRaw: null,
+  processedOrderRemainingAmountRaw: null
+};
+const binAfter = {
+  ...binBefore,
+  amountYRaw: '26000000000',
+  liquiditySupplyRaw: String(520n * Q),
+  feeXPerTokenRaw: String(13n * Q),
+  feeYPerTokenRaw: String(27n * Q)
+};
+
+const shareAlloc = proportionalShare(binBefore, {binId: -1, memeRaw: '0', solRaw: '1500000000'}, 0);
+const prevMap = new Map([[-1, binBefore]]);
+const currMap = new Map([[-1, binAfter]]);
+const shares = [{binId: -1, shareRaw: shareAlloc.shareRaw}];
+const princ = principalForShares(currMap, shares);
+const iv1 = intervalFees(prevMap, currMap, shares, []);
+const iv2 = intervalFees(prevMap, currMap, shares, iv1.growth);
+const ck = checkpointFees(-1, BigInt(shareAlloc.shareRaw), {x: 0n, y: 0n}, {x: 3n * Q + 12345n, y: 0n});
+
+console.log(JSON.stringify({
+  feeRate: {base: String(feeRes.base), variable: String(feeRes.variable), total: String(feeRes.total)},
+  sf1: String(sf1),
+  sf2: String(sf2),
+  shareAlloc,
+  princ: {x: String(princ.x), y: String(princ.y)},
+  iv1: {fx: String(iv1.fees.x), fy: String(iv1.fees.y), gx: iv1.growth[0].xRaw, gy: iv1.growth[0].yRaw},
+  iv2: {fx: String(iv2.fees.x), fy: String(iv2.fees.y), gx: iv2.growth[0].xRaw, gy: iv2.growth[0].yRaw},
+  ck: {fx: String(ck.feeX), fy: String(ck.feeY)}
+}));
+"""
+        )
+
+        b_base, b_var, b_tot, _, _ = fee_rate_from_state(
+            {
+                "static": {
+                    "base_factor": "10000",
+                    "base_fee_power_factor": "0",
+                    "variable_fee_control": "40000",
+                    "protocol_share": "500",
+                },
+                "variable": {"volatility_accumulator": "120"},
+            },
+            100,
+        )
+        self.assertEqual(str(b_base), js_out["feeRate"]["base"])
+        self.assertEqual(str(b_var), js_out["feeRate"]["variable"])
+        self.assertEqual(str(b_tot), js_out["feeRate"]["total"])
+        self.assertEqual(str(scaled_float(0.123456789, 9)), js_out["sf1"])
+        self.assertEqual(str(scaled_float(0.002, 9, ceil=True)), js_out["sf2"])
+
+        q = 1 << 64
+        b0 = BinState(-1, 0, 25_000_000_000, q // 1000, 500 * q, 10 * q, 20 * q, 2)
+        b1 = BinState(-1, 0, 26_000_000_000, q // 1000, 520 * q, 13 * q, 27 * q, 2)
+        alloc = proportional_share(b0, 0, 1_500_000_000, 0)
+        self.assertEqual(str(alloc.share_raw), js_out["shareAlloc"]["shareRaw"])
+        self.assertEqual(str(alloc.opening_principal_y_raw), js_out["shareAlloc"]["openingPrincipalYRaw"])
+        self.assertEqual(str(alloc.rounding_dust_y_raw), js_out["shareAlloc"]["roundingDustYRaw"])
+
+        px, py = principal_for_shares({-1: b1}, [(-1, alloc.share_raw)])
+        self.assertEqual(str(px), js_out["princ"]["x"])
+        self.assertEqual(str(py), js_out["princ"]["y"])
+
+        fx1, fy1, g1 = interval_fees({-1: b0}, {-1: b1}, [(-1, alloc.share_raw)], None)
+        self.assertEqual(str(fx1), js_out["iv1"]["fx"])
+        self.assertEqual(str(fy1), js_out["iv1"]["fy"])
+        self.assertEqual(str(g1[-1][0]), js_out["iv1"]["gx"])
+        self.assertEqual(str(g1[-1][1]), js_out["iv1"]["gy"])
+
+        fx2, fy2, g2 = interval_fees({-1: b0}, {-1: b1}, [(-1, alloc.share_raw)], g1)
+        self.assertEqual(str(fx2), js_out["iv2"]["fx"])
+        self.assertEqual(str(fy2), js_out["iv2"]["fy"])
+        self.assertEqual(str(g2[-1][0]), js_out["iv2"]["gx"])
+        self.assertEqual(str(g2[-1][1]), js_out["iv2"]["gy"])
+
+        ckx, cky = checkpoint_fees(alloc.share_raw, 3 * q + 12345, 0)
+        self.assertEqual(str(ckx), js_out["ck"]["fx"])
+        self.assertEqual(str(cky), js_out["ck"]["fy"])
+
+    def test_strategy_engine_float_and_decision_parity(self) -> None:
+        js_out = _run_node(
+            """
+import {Engine as E} from './research/engine.mjs';
+const c = E.config({binStepBps: 100, anchorPrice: 0.001, feeBps: 80, protocolShare: 0.05});
+const req = {entry: 'holding', pool: 'TEST_POOL', meme: 5000, sol: 5, initialPrice: 0.001, goal: 'balanced', allowDispose: false};
+const s = E.newState(req, c);
+const prices = [0.001, 0.00101, 0.00099, 0.00101, 0.001];
+for (let i = 0; i < prices.length; i++) {
+  const t = 1000 + i * 15;
+  const p = prices[i];
+  E.event(s, c, {
+    type: 'MARKET',
+    id: 'm' + i,
+    t,
+    pool: 'TEST_POOL',
+    references: [],
+    paperTargetMode: true,
+    targetReference: {pool: 'TEST_POOL', price: p, depth: 30, basis: 'TARGET_BIN_SNAPSHOT', observedAt: t, availableAt: t},
+    exitDepth: 30,
+    tokenSafe: null,
+    holderShare: null,
+    holderOutflow: null,
+    buyImbalance: 0.1,
+    flowSol: 12,
+    flowWindowSeconds: 240
+  });
+}
+const bins = [];
+for (let b = -10; b <= 10; b++) bins.push({id: b, externalLiquiditySol: 40});
+E.event(s, c, {type: 'POOL_STATE', id: 'ps0', t: 1060, bins});
+const g = E.classify(s, c);
+const r = E.risk(s, c, s.market.ref.price);
+const cap = E.bidCap(s, c, s.market.ref.price, E.planBins(c, s.market.ref.price, 1, 0, {shape: 'bid_ask', width: 4, alphaBid: 0.5, alphaAsk: 0.5}));
+const w = E.weights(4, 'asymmetric' === 'asymmetric' ? 'hybrid' : 'spot', 0.75, -1);
+const dec = E.decide(s, c, 'adaptive');
+console.log(JSON.stringify({
+  regime: g.regime,
+  trend: g.features.trend,
+  vol: g.features.volatility,
+  eff: g.features.efficiency,
+  cap,
+  weights: w,
+  decision: {
+    actionType: dec.action.type,
+    label: dec.action.label ?? null,
+    spec: dec.action.spec ?? null,
+    reason: dec.reason,
+    utility: dec.selected?.utility ?? null,
+    cvar: dec.selected?.cvar ?? null,
+    expectedAlpha: dec.selected?.expectedAlpha ?? null,
+    feasibleCount: dec.candidates.filter(x => x.feasible).length
+  }
+}));
+"""
+        )
+
+        c = config({"binStepBps": 100, "anchorPrice": 0.001, "feeBps": 80, "protocolShare": 0.05})
+        req = {"entry": "holding", "pool": "TEST_POOL", "meme": 5000.0, "sol": 5.0, "initialPrice": 0.001, "goal": "balanced", "allowDispose": False}
+        s = new_state(req, c)
+        prices = [0.001, 0.00101, 0.00099, 0.00101, 0.001]
+        for i, p in enumerate(prices):
+            t = 1000 + i * 15
+            mkt = {
+                "type": "MARKET",
+                "id": f"m{i}",
+                "t": t,
+                "pool": "TEST_POOL",
+                "references": [],
+                "paperTargetMode": True,
+                "targetReference": {"pool": "TEST_POOL", "price": p, "depth": 30.0, "basis": "TARGET_BIN_SNAPSHOT", "observedAt": t, "availableAt": t},
+                "exitDepth": 30.0,
+                "tokenSafe": None,
+                "holderShare": None,
+                "holderOutflow": None,
+                "buyImbalance": 0.1,
+                "flowSol": 12.0,
+                "flowWindowSeconds": 240,
+            }
+            ref = reference(mkt, c)
+            s["market"] = {**mkt, "ref": ref}
+            s["history"].append(s["market"])
+            s["lastTime"] = t
+        s["poolBins"] = {b: 40.0 for b in range(-10, 11)}
+
+        g = classify(s, c)
+        self.assertEqual(g["regime"], js_out["regime"])
+        self.assertAlmostEqual(g["features"]["trend"], js_out["trend"], places=12)
+        self.assertAlmostEqual(g["features"]["volatility"], js_out["vol"], places=12)
+        self.assertAlmostEqual(g["features"]["efficiency"], js_out["eff"], places=12)
+
+        cap = bid_cap(s, c, s["market"]["ref"]["price"], plan_bins(c, s["market"]["ref"]["price"], 1.0, 0.0, {"shape": "bid_ask", "width": 4, "alphaBid": 0.5, "alphaAsk": 0.5}))
+        self.assertAlmostEqual(cap, js_out["cap"], places=12)
+
+        w = weights(4, "hybrid", 0.75, -1.0)
+        for a, b in zip(w, js_out["weights"]):
+            self.assertAlmostEqual(a, b, places=12)
+
+        dec = decide(s, c, "adaptive")
+        self.assertEqual(dec["action"]["type"], js_out["decision"]["actionType"])
+        self.assertEqual(dec["action"].get("label"), js_out["decision"]["label"])
+        self.assertEqual(dec["reason"], js_out["decision"]["reason"])
+        self.assertEqual(sum(1 for x in dec["candidates"] if x.get("feasible")), js_out["decision"]["feasibleCount"])
+        if dec.get("selected"):
+            self.assertAlmostEqual(dec["selected"]["utility"], js_out["decision"]["utility"], places=9)
+            self.assertAlmostEqual(dec["selected"]["cvar"], js_out["decision"]["cvar"], places=9)
+            self.assertAlmostEqual(dec["selected"]["expectedAlpha"], js_out["decision"]["expectedAlpha"], places=9)
+
+
+if __name__ == "__main__":
+    unittest.main()
