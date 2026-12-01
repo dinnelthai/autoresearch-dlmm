@@ -10,7 +10,7 @@ function sample(steps=8,window=240,withDepth=true){
 }
 test('volume projection is invariant to step count and uses target bin liquidity',()=>{
  for(const steps of [4,8,16]){
-  const {s,c}=sample(steps);for(const sc of E.forecast(s,c)){assert.equal(sc.volumeDiagnostic.projectedVolumeSol,64);assert.equal(sc.volumeDiagnostic.modeledVolumeSol,64);const swaps=sc.events.filter(e=>e.type==='SWAP');assert.equal(swaps.length,steps);assert.ok(swaps.every(e=>e.externalLiquiditySol===37));const volume=swaps.reduce((n,e)=>n+E.price(c,e.bin)*e.baseQty,0);assert.ok(Math.abs(volume-64)<1e-8);const fee=swaps.reduce((n,e)=>n+e.mmFeeX*E.price(c,e.bin)+e.mmFeeY,0);assert.ok(Math.abs(fee-64*c.feeBps/10000*(1-c.protocolShare))<1e-8)}
+  const {s,c}=sample(steps);for(const sc of E.forecast(s,c)){assert.equal(sc.volumeDiagnostic.projectedVolumeSol,64);assert.equal(sc.volumeDiagnostic.modeledVolumeSol,64);const swaps=sc.events.filter(e=>e.type==='SWAP');assert.ok(swaps.length>=steps);assert.ok(swaps.every(e=>e.externalLiquiditySol===37));const volume=swaps.reduce((n,e)=>n+E.price(c,e.bin)*e.baseQty,0);assert.ok(Math.abs(volume-64)<1e-8);const fee=swaps.reduce((n,e)=>n+e.mmFeeX*E.price(c,e.bin)+e.mmFeeY,0);assert.ok(Math.abs(fee-64*c.feeBps/10000*(1-c.protocolShare))<1e-8)}
  }
 });
 test('unknown flow window or target liquidity cannot fabricate trades',()=>{

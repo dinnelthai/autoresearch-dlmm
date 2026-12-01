@@ -16,6 +16,7 @@ import {extractMarket} from './engine-input.mjs';
 import {getSamePairReferences} from './market-api.mjs';
 import {referenceProbeSizes} from './reference-math.mjs';
 import {sha} from './evidence-digest.mjs';
+import {acquireWriterLock} from './terminal-runtime.mjs';
 const ROOT=fileURLToPath(new URL('../../',import.meta.url));
 const RAW=resolve(ROOT,'data/raw');
 const assert=(v,m)=>{if(!v)throw Error(m);};
@@ -41,7 +42,7 @@ assert([positionSeconds,referenceSeconds,historySeconds].every(v=>Number.isInteg
 const idl=resolve(ROOT,cfg.idl??'data/raw/dlmm-idl.json');
 const dir=join(ROOT,'data',marketOnly?'live-preview':'live',pool);await mkdir(dir,{recursive:true,mode:0o700});
 const stateFile=join(dir,'state.json'),lockPath=join(dir,'writer.lock');
-const lock=await open(lockPath,'wx',0o600);
+const lock=await acquireWriterLock(lockPath);
 let state={schemaVersion:1,pool,sequence:0,streams:{},history:{},decisionReady:false,limitations:['Unverified chain observations only; upstream live acceptance not completed.','Separate stream slots are not a common market snapshot.','Polling is not a websocket subscription or proof of continuous history.']};
 let stopping=false,server=null,historyCursor=0,marketHints=[];const positionHints=new Map();const children=new Set(),controller=new AbortController();
 try{
@@ -244,5 +245,5 @@ try{
  if(values.once&&Object.values(state.streams).some(s=>s.status!=='CAPTURED_UNVERIFIED'))process.exitCode=1;
 }finally{
  if(server){server.closeAllConnections();await new Promise(resolve=>server.close(()=>resolve()));}
- await lock.close();await unlink(lockPath);
+ await lock.close();try{await unlink(lockPath);}catch(e){if(e.code!=='ENOENT')throw e;}
 }

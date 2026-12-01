@@ -63,6 +63,6 @@ return async function handle(req,res){
    }
   }
   send(res,404,blocked('NOT_FOUND'));
- }catch(e){const reason=errorCode(e);diagnosticLog({component:'TERMINAL',event:'REQUEST_VALIDATION',status:'BLOCKED',reason,requestId,durationMs:Date.now()-startedAt});send(res,400,{...blocked(reason),requestId})}
+ }catch(e){const reason=errorCode(e);const internal=/^(ANALYSIS_CHILD_FAILED|ANALYSIS_TIMEOUT_OR_SIZE|EACCES|ENOSPC|EMFILE|EIO)/.test(reason)||e?.code&&['EACCES','ENOSPC','EMFILE','EIO'].includes(e.code);const status=internal?500:400;diagnosticLog({component:'TERMINAL',event:internal?'INTERNAL_ERROR':'REQUEST_VALIDATION',status:'BLOCKED',reason,requestId,durationMs:Date.now()-startedAt});send(res,status,{...blocked(reason),requestId})}
 };
 }

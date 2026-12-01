@@ -1,6 +1,7 @@
-// Extracted from the offline research engine; calculations unchanged.
+// Time-normalized regime detection, hysteresis, proxy toxic-flow markout, and capped uncertainty.
 import {EPS,sum} from './numeric.mjs';
 import {markoutSummary} from './accounting.mjs';
+const REF_STEP_SECONDS=60;
 function reference(e,c){
   if(!Array.isArray(e.references))return {valid:false,reason:"MISSING_REFERENCES"};
   const rs=e.references.filter(r=>r.pool!==e.pool&&typeof r.pool==="string"&&typeof r.price==="number"&&r.price>0&&Number.isFinite(r.price)&&typeof r.depth==="number"&&Number.isFinite(r.depth)&&r.depth>=c.minDepthSol&&Number.isFinite(r.availableAt)&&r.availableAt<=e.t&&r.availableAt>=e.t-c.maxReferenceAge&&Number.isFinite(r.observedAt??r.availableAt)&&(r.observedAt??r.availableAt)<=r.availableAt&&(r.observedAt??r.availableAt)>=e.t-c.maxReferenceAge);
@@ -28,26 +29,66 @@ function classify(s,c){
   if(!Number.isFinite(m.exitDepth)||m.exitDepth<c.minDepthSol)flags.push("EXIT_DEPTH_LOW");
   if(Number.isFinite(m.flowSol)&&m.flowSol<c.minFlowSol||!paper&&!Number.isFinite(m.flowSol))flags.push("FLOW_LOW");
   if(!Number.isFinite(m.holderOutflow)||!Number.isFinite(m.buyImbalance))flags.push("FLOW_UNKNOWN");
-  const ps=s.history.slice(-c.regimeLookback).map(x=>x.ref.price);
-  const returns=ps.slice(1).map((p,i)=>Math.log(p/ps[i])),trend=returns.length?sum(returns):0,volatility=Math.sqrt(sum(returns.map(r=>r*r))),path=sum(returns.map(Math.abs)),efficiency=path>EPS?Math.abs(trend)/path:0;
+
+  const hist=s.history.slice(-c.regimeLookback);
+  const ps=hist.map(x=>x.ref.price);
+  const returns=ps.slice(1).map((p,i)=>Math.log(p/ps[i]));
+  const dts=hist.slice(1).map((x,i)=>{
+    const t0=hist[i]?.t,t1=x?.t;
+    return Number.isFinite(t0)&&Number.isFinite(t1)&&t1>t0?t1-t0:REF_STEP_SECONDS;
+  });
+  const totalSpanSec=dts.length?sum(dts):0;
+  const expectedSpanSec=returns.length*REF_STEP_SECONDS;
+  const trend=returns.length?sum(returns):0;
+  const rawVolatility=Math.sqrt(sum(returns.map(r=>r*r)));
+  const timeScale=totalSpanSec>0?Math.min(2.5,Math.max(0.25,Math.sqrt(expectedSpanSec/totalSpanSec))):1.0;
+  const volatility=rawVolatility*timeScale;
+  const path=sum(returns.map(Math.abs));
+  const efficiency=path>EPS?Math.abs(trend)/path:0;
+  // Time-scaled stress check: a longer sampling gap scales the allowed step move by sqrt(dt / 60s).
+  const stepStress=returns.some((r,i)=>r < -c.stressLogReturnThreshold*Math.sqrt(Math.max(1,dts[i])/REF_STEP_SECONDS));
+  let cumStress=false;
+  if(hist.length>=2&&Number.isFinite(hist.at(-1)?.t)){
+    const tEnd=hist.at(-1).t;
+    let acc=0;
+    for(let i=returns.length-1;i>=0;i--){
+      if(Number.isFinite(hist[i]?.t)&&tEnd-hist[i].t>180)break;
+      acc+=returns[i];
+      if(acc < -1.5*c.stressLogReturnThreshold){cumStress=true;break;}
+    }
+  }
+
   const mature=markoutSummary(s);
-  if(mature.bid.count>=c.toxicMarkoutMinSamples&&mature.bid.bps<-c.toxicMarkoutBps)flags.push("TOXIC_BID");
-  if(mature.ask.count>=c.toxicMarkoutMinSamples&&mature.ask.bps<-c.toxicMarkoutBps)flags.push("TOXIC_ASK");
+  const proxy=m.proxyMarkout??s.proxyMarkout??null;
+  const bidCount=mature.bid.count>0?mature.bid.count:(proxy?.bid?.count??0);
+  const bidBps=mature.bid.count>0?mature.bid.bps:(proxy?.bid?.bps??null);
+  const askCount=mature.ask.count>0?mature.ask.count:(proxy?.ask?.count??0);
+  const askBps=mature.ask.count>0?mature.ask.bps:(proxy?.ask?.bps??null);
+  if(bidCount>=c.toxicMarkoutMinSamples&&Number.isFinite(bidBps)&&bidBps<-c.toxicMarkoutBps)flags.push("TOXIC_BID");
+  if(askCount>=c.toxicMarkoutMinSamples&&Number.isFinite(askBps)&&askBps<-c.toxicMarkoutBps)flags.push("TOXIC_ASK");
+
+  // Trend hysteresis: exiting an active trend requires efficiency to drop below 0.8 * threshold.
+  const prevRegime=s.lastRegime??null;
+  const upEffThreshold=prevRegime==="UPTREND"?c.trendEfficiencyThreshold*0.8:c.trendEfficiencyThreshold;
+  const downEffThreshold=prevRegime==="DOWNTREND"?c.trendEfficiencyThreshold*0.8:c.trendEfficiencyThreshold;
+
   let regime="HEALTHY_RANGE";
-  if(flags.includes("TOKEN_RISK")||flags.includes("EXIT_DEPTH_LOW")||returns.some(r=>r < -c.stressLogReturnThreshold))regime="STRESS";
+  if(flags.includes("TOKEN_RISK")||flags.includes("EXIT_DEPTH_LOW")||stepStress||cumStress)regime="STRESS";
   else if(!paper&&(flags.includes("HOLDER_UNKNOWN")||flags.includes("FLOW_UNKNOWN")||ps.length<c.regimeMinObservations))regime="UNKNOWN";
   else if(m.holderOutflow>c.holderOutflowThreshold&&m.buyImbalance<0)regime="DISTRIBUTION_RANGE";
   else if(flags.includes("FLOW_LOW"))regime="DEAD_RANGE";
-  else if(efficiency>c.trendEfficiencyThreshold&&trend>c.trendLogReturnThreshold)regime="UPTREND";
-  else if(efficiency>c.trendEfficiencyThreshold&&trend < -c.trendLogReturnThreshold)regime="DOWNTREND";
+  else if(efficiency>upEffThreshold&&trend>c.trendLogReturnThreshold)regime="UPTREND";
+  else if(efficiency>downEffThreshold&&trend < -c.trendLogReturnThreshold)regime="DOWNTREND";
   if(paper&&ps.length<c.regimeMinObservations)flags.push("REGIME_WARMUP_PROVISIONAL");
-  return {regime,flags,features:{trend,volatility,efficiency,buyImbalance:m.buyImbalance,holderOutflow:m.holderOutflow,markout:mature},calibration:"UNCALIBRATED_RULES"};
+  return {regime,flags,features:{trend,volatility,rawVolatility,efficiency,buyImbalance:m.buyImbalance,holderOutflow:m.holderOutflow,markout:mature,spanSeconds:totalSpanSec},calibration:"UNCALIBRATED_RULES"};
 }
-// Lower-confidence sources need a wider economic improvement margin, not a hard gate.
+// Additive capped uncertainty multiplier (max 2.0x) instead of stacked multiplicative 3.0x penalty.
 function referenceUncertainty(s,c){
   const confidence=s.market?.ref?.confidence;
   const m=s.market,missing=m?.paperTargetMode===true&&(!Number.isFinite(m.holderShare)||!Number.isFinite(m.holderOutflow)||!Number.isFinite(m.flowSol)||m.tokenSafe==null||(s.history?.length??0)<c.regimeMinObservations);
-  return c.uncertaintySol*(confidence==='LOW'?2:confidence==='MEDIUM'?1.5:1)*(missing?1.5:1);
+  const confMult=confidence==='LOW'?1.5:confidence==='MEDIUM'?1.25:1.0;
+  const missAdd=missing?0.35:0.0;
+  return c.uncertaintySol*Math.min(2.0,confMult+missAdd);
 }
 // Shared admission rule for all research and paper decision adapters.
 function marketAdmission(g){

@@ -272,6 +272,7 @@ def screen_configs_gpu(
     agg_rebalances = np.zeros(B, dtype=np.float64)
     agg_active_steps = np.zeros(B, dtype=np.float64)
     total_steps = 0
+    used_segs = 0
 
     for seg in segments:
         data = _prepare_segment_tensors(seg)
@@ -279,6 +280,7 @@ def screen_configs_gpu(
         if T < 3 or M == 0:
             continue
         total_steps += T
+        used_segs += 1
         p0 = data["prices"][0]
         if entry == "holding":
             init_y = initial_quote_y * 0.5
@@ -308,6 +310,7 @@ def screen_configs_gpu(
             shares = xp.zeros((B, M), device=dev, dtype=dtype)
             pending_fx = xp.zeros((B,), device=dev, dtype=dtype)
             pending_fy = xp.zeros((B,), device=dev, dtype=dtype)
+            realized_fee_y = xp.zeros((B,), device=dev, dtype=dtype)
             cost_y = xp.zeros((B,), device=dev, dtype=dtype)
             peak_nav = xp.full((B,), init_nav, device=dev, dtype=dtype)
             max_dd = xp.zeros((B,), device=dev, dtype=dtype)
@@ -330,6 +333,7 @@ def screen_configs_gpu(
             shares = np.zeros((B, M), dtype=np.float64)
             pending_fx = np.zeros(B, dtype=np.float64)
             pending_fy = np.zeros(B, dtype=np.float64)
+            realized_fee_y = np.zeros(B, dtype=np.float64)
             cost_y = np.zeros(B, dtype=np.float64)
             peak_nav = np.full(B, init_nav, dtype=np.float64)
             max_dd = np.zeros(B, dtype=np.float64)
@@ -520,6 +524,7 @@ def screen_configs_gpu(
                 wallet_x = xp.where(must_exit, tot_x, wallet_x)
                 wallet_y = xp.where(must_exit, xp.clamp(tot_y - op_cost, min=0.0), wallet_y)
                 cost_y = xp.where(must_exit, cost_y + op_cost, cost_y)
+                realized_fee_y = xp.where(must_exit, realized_fee_y + pending_fx * px + pending_fy, realized_fee_y)
                 pending_fx = xp.where(must_exit, 0.0, pending_fx)
                 pending_fy = xp.where(must_exit, 0.0, pending_fy)
                 shares = xp.where(must_exit.unsqueeze(1), 0.0, shares)
@@ -541,6 +546,7 @@ def screen_configs_gpu(
                     wallet_x = xp.where(do_open, tot_x - used_x, wallet_x)
                     wallet_y = xp.where(do_open, xp.clamp(tot_y - used_y - op_cost, min=0.0), wallet_y)
                     cost_y = xp.where(do_open, cost_y + op_cost, cost_y)
+                    realized_fee_y = xp.where(do_open, realized_fee_y + pending_fx * px + pending_fy, realized_fee_y)
                     pending_fx = xp.where(do_open, 0.0, pending_fx)
                     pending_fy = xp.where(do_open, 0.0, pending_fy)
                     shares = xp.where(do_open.unsqueeze(1), new_sh_full, shares)
@@ -580,6 +586,7 @@ def screen_configs_gpu(
                     wallet_x[must_exit] = tot_x[must_exit]
                     wallet_y[must_exit] = np.maximum(0.0, tot_y[must_exit] - op_cost)
                     cost_y[must_exit] += op_cost
+                    realized_fee_y[must_exit] += pending_fx[must_exit] * px + pending_fy[must_exit]
                     pending_fx[must_exit] = 0.0
                     pending_fy[must_exit] = 0.0
                     shares[must_exit] = 0.0
@@ -603,6 +610,7 @@ def screen_configs_gpu(
                     wallet_x[do_open] = tot_x[do_open] - used_x[do_open]
                     wallet_y[do_open] = np.maximum(0.0, tot_y[do_open] - used_y[do_open] - op_cost)
                     cost_y[do_open] += op_cost
+                    realized_fee_y[do_open] += pending_fx[do_open] * px + pending_fy[do_open]
                     pending_fx[do_open] = 0.0
                     pending_fy[do_open] = 0.0
                     shares[do_open] = new_sh_full[do_open]
@@ -618,7 +626,7 @@ def screen_configs_gpu(
             end_nav = (wallet_x + princ_x + pending_fx) * p_end + (wallet_y + princ_y + pending_fy)
             alpha_pct = ((end_nav - hodl_end) / init_nav * 100.0).detach().cpu().numpy()
             dd_pct = (max_dd * 100.0).detach().cpu().numpy()
-            fees_np = (pending_fx * p_end + pending_fy).detach().cpu().numpy()
+            fees_np = (realized_fee_y + pending_fx * p_end + pending_fy).detach().cpu().numpy()
             reb_np = rebalances.detach().cpu().numpy()
             act_np = active_steps.detach().cpu().numpy()
         else:
@@ -628,7 +636,7 @@ def screen_configs_gpu(
             end_nav = (wallet_x + princ_x + pending_fx) * p_end + (wallet_y + princ_y + pending_fy)
             alpha_pct = (end_nav - hodl_end) / init_nav * 100.0
             dd_pct = max_dd * 100.0
-            fees_np = pending_fx * p_end + pending_fy
+            fees_np = realized_fee_y + pending_fx * p_end + pending_fy
             reb_np = rebalances
             act_np = active_steps
 
@@ -638,7 +646,7 @@ def screen_configs_gpu(
         agg_rebalances += reb_np
         agg_active_steps += act_np
 
-    n_seg = max(1, len([s for s in segments if len(s.snapshots) >= 3]))
+    n_seg = max(1, used_segs)
     rows: list[dict[str, Any]] = []
     for i, cfg in enumerate(configs):
         mean_alpha = float(agg_alpha_pct[i] / n_seg)

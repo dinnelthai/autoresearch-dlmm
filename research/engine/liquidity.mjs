@@ -1,4 +1,4 @@
-// Extracted from the offline research engine; calculations unchanged.
+// Liquidity allocation with Active Bin proportional adaptation to pool inventory ratio.
 import {EPS,sum,assert,finite,price,binId} from './numeric.mjs';
 import {fresh} from './market.mjs';
 import {bidCap} from './risk.mjs';
@@ -21,19 +21,35 @@ function weights(n,shape,alpha,skew=0){
   const raw=edge.map((v,i)=>(shape==="spot"?1/n:shape==="curve"?curve[i]:shape==="bid_ask"?v/edgeSum:alpha/n+(1-alpha)*v/edgeSum)*Math.exp(skew*(i+1)/n));
   const total=sum(raw);return raw.map(x=>x/total);
 }
-function planBins(c,p,bid,ask,spec){
-  const mid=binId(c,p),n=spec.width;
+// Ask weights allocate nominal SOL value across ask bins (x_i proportional to w_i / p_i).
+// When activeBinRatio (pool's observed Y-value share in the active bin) is supplied,
+// active-bin deposit matches pool composition exactly and leftover capital flows to adjacent one-sided bins.
+function planBins(c,p,bid,ask,spec,activeBinRatio=null){
+  const mid=binId(c,p),n=spec.width,pMid=price(c,mid);
   const wb=weights(n,spec.shape,spec.alphaBid??.5,spec.skewBid??0),wa=weights(n,spec.shape,spec.alphaAsk??.5,spec.skewAsk??0);
   const active=spec.active??0;
   const map=new Map();
   function add(id,x,y){const b=map.get(id)||{id,x:0,y:0,liquidity:0};b.x+=x;b.y+=y;b.liquidity=b.x*price(c,id)+b.y;map.set(id,b)}
+  let actX=ask*active,actY=bid*active;
+  if(active>0&&Number.isFinite(activeBinRatio)&&activeBinRatio>=0&&activeBinRatio<=1){
+    const targetVal=active*(ask*pMid+bid);
+    if(activeBinRatio<=EPS){actY=0;actX=Math.min(ask,targetVal/pMid);}
+    else if(activeBinRatio>=1-EPS){actX=0;actY=Math.min(bid,targetVal);}
+    else{
+      const maxVal=Math.min(targetVal,bid/activeBinRatio,(ask*pMid)/(1-activeBinRatio));
+      actY=maxVal*activeBinRatio;
+      actX=(maxVal*(1-activeBinRatio))/pMid;
+    }
+  }
+  const remBid=Math.max(0,bid-actY),remAsk=Math.max(0,ask-actX);
   const ax=wa.map((w,i)=>w/price(c,mid+1+i)),axs=sum(ax);
-  for(let i=0;i<n;i++){add(mid-1-i,0,bid*(1-active)*wb[i]);add(mid+1+i,ask*(1-active)*ax[i]/axs,0)}
-  add(mid,ask*active,bid*active);return [...map.values()].filter(b=>b.liquidity>EPS).sort((a,b)=>a.id-b.id);
+  for(let i=0;i<n;i++){add(mid-1-i,0,remBid*wb[i]);add(mid+1+i,remAsk*ax[i]/axs,0)}
+  add(mid,actX,actY);return [...map.values()].filter(b=>b.liquidity>EPS).sort((a,b)=>a.id-b.id);
 }
 function deploy(s,c,p,spec){
-  const cap=bidCap(s,c,p,planBins(c,p,1,0,spec)),bid=Math.min(spec.bidFraction*cap,Math.max(0,s.wallet.y-c.minSolReserve)),ask=s.wallet.x*spec.askFraction;
-  const bins=planBins(c,p,bid,ask,spec);s.wallet.y-=sum(bins.map(b=>b.y));s.wallet.x-=sum(bins.map(b=>b.x));
+  const ratio=Number.isFinite(s.market?.activeBinRatio)?s.market.activeBinRatio:null;
+  const cap=bidCap(s,c,p,planBins(c,p,1,0,spec,ratio)),bid=Math.min(spec.bidFraction*cap,Math.max(0,s.wallet.y-c.minSolReserve)),ask=s.wallet.x*spec.askFraction;
+  const bins=planBins(c,p,bid,ask,spec,ratio);s.wallet.y-=sum(bins.map(b=>b.y));s.wallet.x-=sum(bins.map(b=>b.x));
   for(const b of bins){const old=s.bins.find(a=>a.id===b.id);if(old){old.x+=b.x;old.y+=b.y;old.liquidity+=b.liquidity}else s.bins.push(b)}
   s.status=s.bins.length?"OPEN":"FLAT";return {bid,ask};
 }

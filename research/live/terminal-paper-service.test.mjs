@@ -102,7 +102,7 @@ test('real service starts, advances twice, archives and resumes from disk with i
  const third=await resumed.get();assert.equal(third.snapshotCount,3);assert.equal(third.rows[0].latest.totalFeeXRaw,'0');assert.equal(third.rows[0].latest.pnlYRaw,'0');assert.equal(third.pnlReady,false);
  const dir=join(DATA,'paper-auto',A,started.id),{checkpointHash,...state}=JSON.parse(await readFile(join(dir,'checkpoint.json'),'utf8'));assert.equal(checkpointHash,sha(JSON.stringify(state)));
  const history=createPaperHistoryStore({read:(p,n)=>io.safeDataPath(p).then(path=>io.boundedRead(path,n)),atomic:async()=>{throw Error('UNEXPECTED_WRITE')}});
- assert.equal((await history.verify(dir,state)).records,3);const records=JSON.parse(await readFile(join(dir,'history-000000.json'),'utf8'));assert.equal(records[0].observationLog.market.regime,'UNKNOWN');assert.equal(records[0].observationLog.decision.kind,'INITIAL_CONTROLS');assert.equal(records[2].observationLog.decision.kind,'NO_MODEL_DECISION');assert.equal(records[0].rows.length,2);assert.equal(records[0].observationLog.operations.some(x=>x.action==='OPEN'),false);assert.equal(records[2].observationLog.decision.reason,'UNEXPECTED_REVIEW');
+ assert.equal((await history.verify(dir,state)).records,3);const records=JSON.parse(await readFile(join(dir,'history-000000.json'),'utf8'));assert.equal(records[0].observationLog.market.regime,'UNKNOWN');assert.equal(records[0].observationLog.decision.kind,'INITIAL_CONTROLS');assert.equal(records[2].observationLog.decision.kind,'ADAPTIVE_MODEL');assert.equal(records[0].rows.length,2);assert.equal(records[0].observationLog.operations.some(x=>x.action==='OPEN'),false);assert.equal(records[2].observationLog.decision.reason,'MARKET_ADMISSION:STRESS');
  const liveReport=await resumed.report({pool:A,id:started.id});assert.equal(liveReport.observations,3);assert.deepEqual(liveReport.strategies.map(x=>x.mode),['adaptive']);assert.deepEqual(liveReport.chart.points[0].rows.map(x=>x.mode),['adaptive']);assert.equal(liveReport.experimentStatus,'UPDATED_UNVERIFIED');assert.equal(liveReport.logPage.records.length,3);assert.equal(liveReport.historyVerification.records,3);
  assert.equal((await resumed.pause({pool:A,id:started.id})).running,false);
  const ctx=await resumed.context();assert.equal(ctx.reviewHash,null);
@@ -117,7 +117,7 @@ test('real service starts, advances twice, archives and resumes from disk with i
  assert.equal(waiting.rows.find(r=>r.mode==='adaptive').status,'HOLD_ONLY');
  const tuned=JSON.parse(await readFile(join(DATA,'paper-auto',A,waiting.id,'checkpoint.json'),'utf8'));assert.equal(tuned.adaptiveRequest.riskConfig.lambda,1.25);
  now+=10000;await capture(5,110n,now-1000,now);await resumed.tick();
- const observed=await resumed.get();assert.equal(observed.snapshotCount,2);assert.equal(observed.rows.find(r=>r.mode==='adaptive').status,'HOLD_ONLY');assert.equal(observed.rows.find(r=>r.mode==='adaptive').adaptiveReason,'UNEXPECTED_REVIEW');
+ const observed=await resumed.get();assert.equal(observed.snapshotCount,2);assert.equal(observed.rows.find(r=>r.mode==='adaptive').status,'HOLD_ONLY');assert.equal(observed.rows.find(r=>r.mode==='adaptive').adaptiveReason,'MARKET_ADMISSION:STRESS');
  assert.deepEqual(featureCalls,[2,3,4,5]);assert.equal(observed.featureCollection.slot,5);
  now+=10000;await capture(6,120n,now-1000,now);await resumed.tick();assert.deepEqual(featureCalls,[2,3,4,5]);assert.equal((await resumed.get()).snapshotCount,3);
  await resumed.pause({pool:A,id:waiting.id});

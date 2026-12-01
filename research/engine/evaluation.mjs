@@ -1,4 +1,4 @@
-// Extracted from the offline research engine; calculations unchanged.
+// Scenario evaluation with probability-weighted expectation and CVaR.
 import {EPS,clone,sum,assert,price,cvar} from './numeric.mjs';
 import {nav,reportAt} from './accounting.mjs';
 import {fresh,classify,marketAdmission} from './market.mjs';
@@ -26,11 +26,13 @@ function evaluate(s,c,action,scenarios,{mappedStart=null}={}){
       if(g.flags.includes("TOXIC_ASK")&&sum(start.bins.map(b=>b.x))>EPS)throw Error("TOXIC_ASK");
     }
     if(rr.violations.length)throw Error(rr.violations.join(","));
-    for(const scenario of scenarios){
+    const rawWeights=scenarios.map(sc=>Number.isFinite(sc.weight)&&sc.weight>0?sc.weight:1/scenarios.length);
+    const wSum=sum(rawWeights);
+    const weights=rawWeights.map(w=>w/wSum);
+    for(let scIdx=0;scIdx<scenarios.length;scIdx++){
+      const scenario=scenarios[scIdx];
       const sim=clone(mappedStart?start:s);sim.pending=null;sim.seen=[];sim.lastTime=s.lastTime;sim.quality=[];
       if(!mappedStart&&!["HOLD","NO_LP"].includes(action.type))submit(sim,c,action,s.lastTime);
-      // Observe pre/post-action path, not just the terminal mark. Existing passive
-      // exposure remains a comparator even when a hypothetical shock violates limits.
       let minNav=base,peakNav=base,maxDrawdownSol=0,maxInventoryRatio=0,maxInventoryTokens=0,minWalletSol=Infinity,maxStressLossSol=0,minExitHeadroomSol=Infinity,observations=0,unobserved=0;
       const pathViolations=new Set(),fillStats={swapCount:0,eligibleCount:0,filledCount:0,inventoryLimitedCount:0,requestedNotionalSol:0,filledNotionalSol:0};
       function observe(){
@@ -51,9 +53,9 @@ function evaluate(s,c,action,scenarios,{mappedStart=null}={}){
       const end=reportAt(sim,sim.market.ref.price),before=reportAt(s,sim.market.ref.price);
       assert([end.nav,end.alpha,end.ratio,end.fee,end.cost,before.alpha,before.fee,before.cost].every(Number.isFinite),'SCENARIO_NONFINITE_OUTPUT');
       if(sim.quality.some(q=>q.reason==="FROZEN_PATH_SHARE_LIMIT"))throw Error("FROZEN_PATH_SHARE_LIMIT");
-      out.push({name:scenario.name,incrementalAlpha:end.alpha-before.alpha,pnl:end.nav-base,loss:Math.max(0,base-minNav),terminalLoss:Math.max(0,base-end.nav),ratio:end.ratio,fee:end.fee-before.fee,cost:end.cost-before.cost,fillDiagnostics:{...fillStats,filledNotionalFraction:fillStats.requestedNotionalSol>0?fillStats.filledNotionalSol/fillStats.requestedNotionalSol:null,basis:'SYNTHETIC_PARTICIPATION_NOT_PROBABILITY'},pathRisk:{minNav,maxDrawdownSol,maxInventoryRatio,maxInventoryTokens,minWalletSol,maxStressLossSol,minExitHeadroomSol,observations,violations:[...pathViolations]}});
+      out.push({name:scenario.name,weight:weights[scIdx],incrementalAlpha:end.alpha-before.alpha,pnl:end.nav-base,loss:Math.max(0,base-minNav),terminalLoss:Math.max(0,base-end.nav),ratio:end.ratio,fee:end.fee-before.fee,cost:end.cost-before.cost,fillDiagnostics:{...fillStats,filledNotionalFraction:fillStats.requestedNotionalSol>0?fillStats.filledNotionalSol/fillStats.requestedNotionalSol:null,basis:'SYNTHETIC_PARTICIPATION_NOT_PROBABILITY'},pathRisk:{minNav,maxDrawdownSol,maxInventoryRatio,maxInventoryTokens,minWalletSol,maxStressLossSol,minExitHeadroomSol,observations,violations:[...pathViolations]}});
     }
-    const mean=fn=>sum(out.map(fn))/out.length,tail=cvar(out.map(a=>a.loss),c.beta),terminalCvar=cvar(out.map(a=>a.terminalLoss),c.beta),utility=mean(a=>a.incrementalAlpha)-c.lambda*tail-c.kappaSol*mean(a=>(a.ratio-c.targetRatio)**2);
+    const mean=fn=>sum(out.map((a,i)=>fn(a)*weights[i])),tail=cvar(out.map(a=>a.loss),c.beta,weights),terminalCvar=cvar(out.map(a=>a.terminalLoss),c.beta,weights),utility=mean(a=>a.incrementalAlpha)-c.lambda*tail-c.kappaSol*mean(a=>(a.ratio-c.targetRatio)**2);
     assert(Number.isFinite(utility)&&Number.isFinite(tail),'SCENARIO_NONFINITE_SCORE');
     return {action,feasible:true,...(mappedStart?{scoreBasis:'MAPPED_IMMEDIATE_ACTION_SCENARIOS'}:{}),utility,expectedPnl:mean(a=>a.pnl),expectedAlpha:mean(a=>a.incrementalAlpha),expectedFee:mean(a=>a.fee),expectedOperationCost:mean(a=>a.cost),cvar:tail,terminalCvar,pathRisk:{lossBasis:'MAX_LOSS_FROM_INITIAL_NAV_ALONG_SAMPLED_PATH',breachScenarioCount:out.filter(a=>a.pathRisk.violations.length).length,scenarioCount:out.length,maxDrawdownSol:Math.max(...out.map(a=>a.pathRisk.maxDrawdownSol)),maxInventoryRatio:Math.max(...out.map(a=>a.pathRisk.maxInventoryRatio)),maxInventoryTokens:Math.max(...out.map(a=>a.pathRisk.maxInventoryTokens)),minWalletSol:Math.min(...out.map(a=>a.pathRisk.minWalletSol)),maxStressLossSol:Math.max(...out.map(a=>a.pathRisk.maxStressLossSol)),minExitHeadroomSol:Math.min(...out.map(a=>a.pathRisk.minExitHeadroomSol)),violations:[...new Set(out.flatMap(a=>a.pathRisk.violations))]},volumeDiagnostics:scenarios.map(v=>v.volumeDiagnostic??null),fillDiagnostics:out.map(v=>({name:v.name,...v.fillDiagnostics})),scenarios:out,allocation:clone(start.bins),allocationLabel:"IMMEDIATE_PLAN_PREVIEW_NOT_EXECUTION",risk:rr};
   }catch(err){return {action,feasible:false,reason:err.message}}
@@ -61,9 +63,10 @@ function evaluate(s,c,action,scenarios,{mappedStart=null}={}){
 // Matched scenario difference; costs already included in net NAV, never deduct twice.
 function compareWithHold(candidate,hold,c){
   if(!candidate?.feasible||!hold?.feasible||!Array.isArray(candidate.scenarios)||!Array.isArray(hold.scenarios)||!candidate.scenarios.length||candidate.scenarios.length!==hold.scenarios.length)return {status:'HOLD_COMPARISON_UNAVAILABLE',eligible:false};
-  const rows=candidate.scenarios.map((x,i)=>{const h=hold.scenarios[i];if(x.name!==h.name||![x.pnl,h.pnl,x.cost,h.cost,x.fee,h.fee].every(Number.isFinite))return null;const net=x.pnl-h.pnl,cost=x.cost-h.cost;return {name:x.name,netPnlDeltaSol:net,grossBeforeOperationCostDeltaSol:net+cost,operationCostDeltaSol:cost,feeDeltaSol:x.fee-h.fee}});
+  const rows=candidate.scenarios.map((x,i)=>{const h=hold.scenarios[i];if(x.name!==h.name||![x.pnl,h.pnl,x.cost,h.cost,x.fee,h.fee].every(Number.isFinite))return null;const net=x.pnl-h.pnl,cost=x.cost-h.cost,w=Number.isFinite(x.weight)&&x.weight>0?x.weight:1/candidate.scenarios.length;return {name:x.name,weight:w,netPnlDeltaSol:net,grossBeforeOperationCostDeltaSol:net+cost,operationCostDeltaSol:cost,feeDeltaSol:x.fee-h.fee}});
   if(rows.some(x=>!x)||!Number.isFinite(candidate.utility)||!Number.isFinite(hold.utility))return {status:'HOLD_COMPARISON_UNAVAILABLE',eligible:false};
-  const mean=k=>sum(rows.map(x=>x[k]))/rows.length,net=mean('netPnlDeltaSol'),cost=mean('operationCostDeltaSol'),gross=mean('grossBeforeOperationCostDeltaSol'),utilityDelta=candidate.utility-hold.utility,margin=c.minImprovementSol+c.uncertaintySol;
+  const wSum=sum(rows.map(r=>r.weight));
+  const mean=k=>sum(rows.map(x=>x[k]*x.weight))/wSum,net=mean('netPnlDeltaSol'),cost=mean('operationCostDeltaSol'),gross=mean('grossBeforeOperationCostDeltaSol'),utilityDelta=candidate.utility-hold.utility,margin=c.minImprovementSol+c.uncertaintySol;
   return {status:'MATCHED_SYNTHETIC_HOLD_COMPARISON',eligible:net>EPS&&utilityDelta>margin,netPnlDeltaSol:net,grossBeforeOperationCostDeltaSol:gross,operationCostDeltaSol:cost,feeDeltaSol:mean('feeDeltaSol'),utilityDelta,requiredUtilityMarginSol:margin,positiveNetScenarioCount:rows.filter(x=>x.netPnlDeltaSol>EPS).length,scenarioCount:rows.length,rows,costBasis:'DECLARED_LOGICAL_OPERATION_AGGREGATE_ALREADY_IN_NET_NAV'};
 }
 export {evaluate,compareWithHold};

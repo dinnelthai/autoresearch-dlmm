@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 import datetime as dt
@@ -323,6 +323,7 @@ def stage_to_cache(
     selection: list[dict[str, Any]],
     cache_dir: Path | None,
     verify_hashes: bool = True,
+    already_verified: bool = False,
 ) -> Path:
     """Copy verified study partitions to local NVMe cache to speed up Drive FUSE reads."""
     if cache_dir is None:
@@ -339,7 +340,7 @@ def stage_to_cache(
         src_rev = study_root / pool / day / rev
         dst_rev = target_root / pool / day / rev
         dst_rev.mkdir(parents=True, exist_ok=True)
-        m = verify_revision(study_root, pool, day, rev, verify_hashes=verify_hashes)
+        m = json.loads((src_rev / "manifest.json").read_text(encoding="utf-8")) if already_verified else verify_revision(study_root, pool, day, rev, verify_hashes=verify_hashes)
         m_src = src_rev / "manifest.json"
         m_dst = dst_rev / "manifest.json"
         if not m_dst.exists() or sha256_file(m_src) != sha256_file(m_dst):
@@ -384,10 +385,10 @@ def load_pool_dataset(
     for s in pool_sel:
         verify_revision(study_root, s["pool"], s["day"], s["revision"], verify_hashes=verify_hashes)
 
-    read_root = stage_to_cache(study_root, pool_sel, cache_dir, verify_hashes=verify_hashes)
+    read_root = stage_to_cache(study_root, pool_sel, cache_dir, verify_hashes=verify_hashes, already_verified=True)
 
     pool_rows: list[dict[str, Any]] = []
-    bin_rows_by_slot: dict[int, list[dict[str, Any]]] = {}
+    bin_rows_by_slot: dict[tuple[int, int], list[dict[str, Any]]] = {}
     swap_rows: list[dict[str, Any]] = []
     tx_status_counts: Counter[str] = Counter()
     null_block_time_count = 0
@@ -460,6 +461,7 @@ def load_pool_dataset(
         )
     swaps.sort(key=lambda s: (s.slot, s.block_time, s.tx_index, s.event_index))
     swap_times = [s.block_time for s in swaps]
+    swap_slots = [s.slot for s in swaps]
 
     intervals = [
         iv for iv in (catalog.get("poolIntervals") or []) if iv.get("pool") == pool
@@ -577,7 +579,9 @@ def load_pool_dataset(
             return
         s0 = cur[0]
         lo_slot, hi_slot = cur[0].slot, cur[-1].slot
-        seg_swaps = [sw for sw in swaps if lo_slot <= sw.slot <= hi_slot]
+        sw_lo = bisect_left(swap_slots, lo_slot)
+        sw_hi = bisect_right(swap_slots, hi_slot)
+        seg_swaps = swaps[sw_lo:sw_hi]
         segments.append(
             PoolSegment(
                 pool=pool,
@@ -610,7 +614,7 @@ def load_pool_dataset(
                 and snap.decimals_y == prev.decimals_y
                 and snap.interval_id == prev.interval_id
             )
-            if not same_identity or dt_sec > max_gap_seconds or snap.slot <= prev.slot:
+            if not same_identity or dt_sec < 0 or dt_sec > max_gap_seconds or snap.slot <= prev.slot:
                 _flush()
         cur.append(snap)
     _flush()

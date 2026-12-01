@@ -121,7 +121,8 @@ def simulate_candle_fees(state, pool, price_open, price_close,
     total_fees = 0.0
     for bin_idx in bins_crossed:
         our_liq = pos.bin_liquidity[bin_idx]
-        est_bin_tvl = tvl_estimate_usd / pos.num_bins
+        # Use fixed reference active pool width (69 bins) so wider strategy ranges cannot artificially shrink bin TVL.
+        est_bin_tvl = tvl_estimate_usd / 69
         lp_share = our_liq / (est_bin_tvl + our_liq)
         bin_fee = volume_per_bin * fee_rate_decimal * lp_share
         bin_fee *= (1 - pool.protocol_fee_pct / 100)

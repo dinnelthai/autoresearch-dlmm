@@ -48,8 +48,8 @@ check(Engine.analyzeRequest(bizReq,[{...Engine.demo("range")[0],references:[]}])
 check(Engine.run(bizReq,Engine.demo("crash"),{executionDelaySeconds:0}).riskBreaches>0,"risk monitor");console.log("Integration assertions:",count);
 
 // Exercise active decision branches using test-only overrides, never production calibration.
-const branchCfg={executionDelaySeconds:0,lambda:0,kappaSol:0,minImprovementSol:0,uncertaintySol:0};
-const branchEvents=Engine.demo("range",branchCfg).map(e=>e.type==="MARKET"?{...e,flowSol:100}:e);
+const branchCfg={executionDelaySeconds:0,lambda:0,kappaSol:0,minImprovementSol:0,uncertaintySol:0,feeBps:150};
+const branchEvents=Engine.demo("up",branchCfg).map(e=>e.type==="MARKET"?{...e,flowSol:500}:e);
 const branch=Engine.run(req,branchEvents,branchCfg);check(branch.state.receipts.some(x=>x.action==="OPEN"&&x.status==="CONFIRMED"),"adaptive open");check(branch.state.receipts.some(x=>x.action==="REPOSITION"&&x.status==="CONFIRMED"),"adaptive reposition");check(Math.abs(branch.report.residual)<1e-8,"adaptive accounting");
 const stressReq={entry:"position",pool:"DEMO_POOL",sol:5,meme:0,positionBins:[{id:1,x:30000,y:0},{id:-1,x:0,y:1}],initialPrice:.0001};
 const stress=Engine.run(stressReq,Engine.demo("crash"),cfg);check(stress.state.decisions[0].action.type==="HOLD","warmup should not liquidate");check(stress.state.decisions.some(d=>d.regime==="STRESS"&&d.action.type==="REMOVE_AND_HOLD"),"stress removal");check(Math.abs(stress.report.residual)<1e-8,"stress ledger");

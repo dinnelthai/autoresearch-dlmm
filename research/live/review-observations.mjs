@@ -122,6 +122,8 @@ export function collectedPaperInputs({m,req,samples,asOf}){
  if(last&&!last.ref.valid)throw Error('PAPER_REFERENCE_'+last.ref.reason);
  const observations=evaluated.filter(e=>e.ref.valid);
  const latest=observations.at(-1);
- assert(latest&&latest.ref.expiresAt>=asOf&&asOf-latest.t<=cfg.maxReferenceAge,'PAPER_COLLECTED_MODEL_WARMUP');
+ // Require minimum distinct observations when not in target-pool single-tick mode.
+ const requireWarmup=latest&&latest.paperTargetMode!==true;
+ assert(latest&&(!requireWarmup||observations.length>=cfg.regimeMinObservations)&&latest.ref.expiresAt>=asOf&&asOf-latest.t<=cfg.maxReferenceAge,'PAPER_COLLECTED_MODEL_WARMUP');
  return {asOf,cfg,observations,latest,basis:PAPER_OBSERVATION_BASIS};
 }

@@ -513,24 +513,27 @@ def classify_feasibility_verdict(
     chal_bundle = sweep_out["challenger"]
     chal_row = chal_bundle["row"] if chal_bundle else None
 
-    inc_val = inc_row["validation"]["netAlphaPct"] or 0.0
-    inc_test = inc_row["test"]["netAlphaPct"] or 0.0
-    inc_val_score = inc_row["validation"]["score"] or -1e9
-    inc_test_score = inc_row["test"]["score"] or -1e9
+    def _num(val: Any, default: float) -> float:
+        return float(val) if val is not None else default
+
+    inc_val = _num(inc_row["validation"]["netAlphaPct"], 0.0)
+    inc_test = _num(inc_row["test"]["netAlphaPct"], 0.0)
+    inc_val_score = _num(inc_row["validation"]["score"], -1e9)
+    inc_test_score = _num(inc_row["test"]["score"], -1e9)
 
     static_controls = sweep_out["staticControls"]
     best_static_val = max(
-        (static_controls[m]["validation"]["score"] or -1e9) for m in ("no_lp", "spot", "curve", "bid_ask")
+        _num(static_controls[m]["validation"]["score"], -1e9) for m in ("no_lp", "spot", "curve", "bid_ask")
     )
     best_static_test = max(
-        (static_controls[m]["test"]["score"] or -1e9) for m in ("no_lp", "spot", "curve", "bid_ask")
+        _num(static_controls[m]["test"]["score"], -1e9) for m in ("no_lp", "spot", "curve", "bid_ask")
     )
 
     if chal_row is not None:
-        c_val = chal_row["validation"]["netAlphaPct"] or 0.0
-        c_test = chal_row["test"]["netAlphaPct"] or 0.0
-        c_val_score = chal_row["validation"]["score"] or -1e9
-        c_test_score = chal_row["test"]["score"] or -1e9
+        c_val = _num(chal_row["validation"]["netAlphaPct"], 0.0)
+        c_test = _num(chal_row["test"]["netAlphaPct"], 0.0)
+        c_val_score = _num(chal_row["validation"]["score"], -1e9)
+        c_test_score = _num(chal_row["test"]["score"], -1e9)
         c_val_breach = chal_row["validation"]["riskBreaches"]
         c_test_breach = chal_row["test"]["riskBreaches"]
         inc_val_breach = inc_row["validation"]["riskBreaches"]

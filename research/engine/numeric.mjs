@@ -1,4 +1,4 @@
-// Extracted from the offline research engine; calculations unchanged.
+// Extracted from the offline research engine; mathematical model upgraded.
 
 const EPS=1e-9, clone=o=>JSON.parse(JSON.stringify(o)), sum=a=>a.reduce((s,v)=>s+v,0), clip=(x,l,h)=>Math.min(h,Math.max(l,x));
 const DEFAULTS=Object.freeze({binStepBps:100,anchorPrice:0.0001,maxInventoryRatio:.65,maxInventoryTokens:200000,minSolReserve:1,maxLossSol:6,stressDrop:.6,maxBinShare:.1,lambda:.5,kappaSol:.2,targetRatio:.45,beta:.95,minImprovementSol:.005,uncertaintySol:.005,operationCostSol:.002,cooldownSeconds:120,executionDelaySeconds:10,maxRebalances:8,maxTurnoverSol:30,maxReferenceAge:120,maxReferenceDivergence:.05,minDepthSol:2,maxHolderShare:.55,minFlowSol:1,markoutSeconds:30,regimeLookback:12,regimeMinObservations:3,trendEfficiencyThreshold:.65,trendLogReturnThreshold:.025,stressLogReturnThreshold:.20,holderOutflowThreshold:.1,toxicMarkoutBps:100,toxicMarkoutMinSamples:3,forecastSteps:8,forecastHorizonSeconds:480,feeBps:30,protocolShare:.05,slippageBps:50,referencePrice:0.0001});
@@ -15,7 +15,25 @@ function config(overrides={}) {
 }
 function price(c,id){assert(Number.isInteger(id),"bin id must be integer");let p=c.anchorPrice*Math.pow(1+c.binStepBps/10000,id);return finite(p,"bin price",Number.MIN_VALUE);}
 function binId(c,p){return Math.round(Math.log(finite(p,"price",Number.MIN_VALUE)/c.anchorPrice)/Math.log(1+c.binStepBps/10000))}
-function cvar(losses,beta){assert(losses.length>0,"empty loss sample");finite(beta,"beta",0,1);assert(beta<1&&losses.every(v=>Number.isFinite(v)&&v>=0),"invalid loss sample");const a=losses.slice().sort((x,y)=>y-x),mass=a.length*(1-beta);let s=0;for(let i=0;i<a.length&&i<mass;i++)s+=a[i]*Math.min(1,mass-i);return s/mass}
+function cvar(losses,beta,weights=null){
+  assert(losses.length>0,"empty loss sample");
+  finite(beta,"beta",0,1);
+  assert(beta<1&&losses.every(v=>Number.isFinite(v)&&v>=0),"invalid loss sample");
+  const w=weights?weights:losses.map(()=>1/losses.length);
+  assert(w.length===losses.length&&w.every(v=>Number.isFinite(v)&&v>=0),"invalid cvar weights");
+  const wSum=sum(w);
+  assert(wSum>EPS,"invalid cvar weights");
+  const pairs=losses.map((l,i)=>({l,w:w[i]/wSum})).sort((a,b)=>b.l-a.l);
+  const tail=1-beta;
+  let rem=tail,acc=0;
+  for(const p of pairs){
+    if(rem<=EPS)break;
+    const take=Math.min(p.w,rem);
+    acc+=p.l*take;
+    rem-=take;
+  }
+  return acc/tail;
+}
 function requestConfig(request,overrides={}){
   const goals={defensive:{lambda:1,kappaSol:.3,targetRatio:.25},balanced:{},growth:{lambda:.25,kappaSol:.4,targetRatio:.65}};assert(Object.hasOwn(goals,request.goal??"balanced"),"invalid goal");
   return config({...goals[request.goal??"balanced"],...(request.horizonSeconds!=null?{forecastHorizonSeconds:finite(request.horizonSeconds,"horizon",1)}:{}),...overrides});

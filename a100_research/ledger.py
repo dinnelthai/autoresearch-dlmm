@@ -254,6 +254,8 @@ class PaperLedger:
     principal_y_raw: int = 0
     pending_fee_x_raw: int = 0
     pending_fee_y_raw: int = 0
+    fee_carry_x_raw: int = 0
+    fee_carry_y_raw: int = 0
     claimed_fee_x_raw: int = 0
     claimed_fee_y_raw: int = 0
     cost_y_raw: int = 0
@@ -325,8 +327,8 @@ class PaperLedger:
 
         try:
             fx, fy, next_growth = interval_fees(prev_bins, curr_bins, self.shares, self.acc_growth)
-            self.pending_fee_x_raw = fx
-            self.pending_fee_y_raw = fy
+            self.pending_fee_x_raw = self.fee_carry_x_raw + fx
+            self.pending_fee_y_raw = self.fee_carry_y_raw + fy
             self.acc_growth = next_growth
         except LedgerError as exc:
             # Never fabricate fees when external share cap or bin coverage is violated
@@ -346,6 +348,8 @@ class PaperLedger:
         self.claimed_fee_y_raw += self.pending_fee_y_raw
         self.pending_fee_x_raw = 0
         self.pending_fee_y_raw = 0
+        self.fee_carry_x_raw = 0
+        self.fee_carry_y_raw = 0
 
     def _release_all(self, curr_bins: dict[int, BinState]) -> tuple[int, int]:
         if self.shares:
@@ -392,7 +396,6 @@ class PaperLedger:
 
         if action_type == "REDUCE":
             _assert(self.is_open and 0.0 < reduce_fraction < 1.0, "PAPER_ADAPTIVE_REDUCE_FRACTION")
-            self._pay_cost(operation_cost_quote)
             den = 1_000_000_000
             frac_num = scaled_float(reduce_fraction, 9)
             new_shares = [
@@ -401,15 +404,20 @@ class PaperLedger:
             ]
             new_shares = [(bid, s) for bid, s in new_shares if s > 0]
             _assert(len(new_shares) > 0, "PAPER_ADAPTIVE_REDUCE_DUST")
+            # Validate principal before mutating wallet/cost so failed REDUCE is atomic.
             ret_x, ret_y = principal_for_shares(curr_bins, new_shares)
             dx = max(0, self.principal_x_raw - ret_x)
             dy = max(0, self.principal_y_raw - ret_y)
+            self._pay_cost(operation_cost_quote)
             self.wallet_x_raw += dx
             self.wallet_y_raw += dy
             self.principal_x_raw = ret_x
             self.principal_y_raw = ret_y
             self.shares = new_shares
-            self.acc_growth = {bid: self.acc_growth.get(bid, (0, 0)) for bid, _ in new_shares}
+            # Preserve accrued unpaid fees in fee_carry and reset acc_growth (matches JS paper-snapshot-run-core.mjs).
+            self.fee_carry_x_raw = self.pending_fee_x_raw
+            self.fee_carry_y_raw = self.pending_fee_y_raw
+            self.acc_growth = {bid: (0, 0) for bid, _ in new_shares}
             self.turnover_y_raw += dy + (dx * price_q64_raw // Q64)
             self.last_action_time = t
             return {"status": "CONFIRMED", "action": action_type}
@@ -431,6 +439,8 @@ class PaperLedger:
             self.principal_y_raw,
             self.pending_fee_x_raw,
             self.pending_fee_y_raw,
+            self.fee_carry_x_raw,
+            self.fee_carry_y_raw,
             self.claimed_fee_x_raw,
             self.claimed_fee_y_raw,
             self.cost_y_raw,
@@ -494,6 +504,8 @@ class PaperLedger:
                 self.principal_y_raw,
                 self.pending_fee_x_raw,
                 self.pending_fee_y_raw,
+                self.fee_carry_x_raw,
+                self.fee_carry_y_raw,
                 self.claimed_fee_x_raw,
                 self.claimed_fee_y_raw,
                 self.cost_y_raw,

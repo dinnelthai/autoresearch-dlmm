@@ -265,5 +265,78 @@ console.log(JSON.stringify({
             self.assertAlmostEqual(dec["selected"]["expectedAlpha"], js_out["decision"]["expectedAlpha"], places=9)
 
 
+
+    def test_reduce_preserves_accrued_fees_and_is_atomic(self) -> None:
+        from a100_research.ledger import LedgerError, PaperLedger
+        q = 1 << 64
+        b0 = BinState(-1, 0, 25_000_000_000, q // 1000, 500 * q, 10 * q, 20 * q, 2)
+        b1 = BinState(-1, 0, 25_000_000_000, q // 1000, 500 * q, 10 * q, 30 * q, 2)
+        b2 = BinState(-1, 0, 25_000_000_000, q // 1000, 500 * q, 10 * q, 40 * q, 2)
+        ledger = PaperLedger(
+            decimals_x=6, decimals_y=9,
+            wallet_x_raw=0, wallet_y_raw=10_000_000_000,
+            baseline_x_raw=0, baseline_y_raw=10_000_000_000,
+            initial_nav_y=10.0,
+        )
+        ledger.apply_action(
+            "OPEN", {-1: b0}, 0, q // 1000, 1000, 0.002, 1.0, 0.1, 8, 30.0,
+            planned_bins=[{"id": -1, "x": 0.0, "y": 1.5}],
+        )
+        ledger.update_on_snapshot({-1: b0}, {-1: b1})
+        fee_before_reduce = ledger.pending_fee_y_raw
+        self.assertGreater(fee_before_reduce, 0)
+        # Failed REDUCE (missing bin) must NOT deduct operation cost
+        wallet_before_fail = ledger.wallet_y_raw
+        cost_before_fail = ledger.cost_y_raw
+        with self.assertRaises(LedgerError):
+            ledger.apply_action("REDUCE", {}, 0, q // 1000, 1010, 0.002, 1.0, 0.1, 8, 30.0, reduce_fraction=0.5)
+        self.assertEqual(ledger.wallet_y_raw, wallet_before_fail)
+        self.assertEqual(ledger.cost_y_raw, cost_before_fail)
+        # Successful REDUCE must preserve fee_before_reduce and add new fees on next snapshot
+        ledger.apply_action("REDUCE", {-1: b1}, 0, q // 1000, 1020, 0.002, 1.0, 0.1, 8, 30.0, reduce_fraction=0.5)
+        self.assertEqual(ledger.fee_carry_y_raw, fee_before_reduce)
+        ledger.update_on_snapshot({-1: b1}, {-1: b2})
+        self.assertGreater(ledger.pending_fee_y_raw, fee_before_reduce)
+
+    def test_zero_score_verdict_not_treated_as_negative_infinity(self) -> None:
+        from types import SimpleNamespace
+        from a100_research.diagnostics import classify_feasibility_verdict
+        ds = SimpleNamespace(pool="TEST_POOL", audit={"snapshotCount": 200, "estimatedCoverageRatio": 0.95})
+        seg = SimpleNamespace(snapshots=[1, 2, 3])
+        sweep_out = {
+            "incumbent": {"row": {
+                "validation": {"netAlphaPct": 0.0, "score": 0.0, "riskBreaches": 0},
+                "test": {"netAlphaPct": 0.0, "score": 0.0, "riskBreaches": 0, "activeLpPct": 0.0},
+            }},
+            "challenger": {"row": {
+                "validation": {"netAlphaPct": 0.05, "score": -0.5, "riskBreaches": 0},
+                "test": {"netAlphaPct": 0.05, "score": -0.5, "riskBreaches": 0},
+            }},
+            "staticControls": {
+                m: {"validation": {"score": 0.0 if m == "no_lp" else -1.0}, "test": {"score": 0.0 if m == "no_lp" else -1.0}}
+                for m in ("no_lp", "spot", "curve", "bid_ask")
+            },
+        }
+        diag = {
+            "oracle": {"available": True, "staticOracleAlphaPct": 0.5, "dynamicOracleAlphaPct": 1.0},
+            "o01PathModel": {"empiricalGainPct": 0.0},
+            "o02RegimeDetection": {"regimeSwitches": 0},
+            "o03O05FeeForecast": {"biasRatio": 0.0},
+            "o04O06ActionsAndRejections": {"topRejectionReasons": {}},
+            "o07SwapMarkout": {"lpBidMeanMarkoutBps": 0.0, "lpAskMeanMarkoutBps": 0.0},
+        }
+        verdict = classify_feasibility_verdict(ds, [seg], [seg], [seg], sweep_out, diag)
+        self.assertEqual(verdict["verdictCode"], "ALGORITHM_BOTTLENECK")
+
+    def test_active_bin_proportional_adaptation(self) -> None:
+        c = config({"binStepBps": 100, "anchorPrice": 1.0})
+        bins = plan_bins(c, 1.0, 10.0, 10.0, {"shape": "curve", "width": 4, "active": 0.2}, active_bin_ratio=0.75)
+        mid_bin = next(b for b in bins if b["id"] == 0)
+        ratio = mid_bin["y"] / (mid_bin["x"] * 1.0 + mid_bin["y"])
+        self.assertAlmostEqual(ratio, 0.75, places=9)
+        self.assertAlmostEqual(sum(b["x"] for b in bins), 10.0, places=9)
+        self.assertAlmostEqual(sum(b["y"] for b in bins), 10.0, places=9)
+
+
 if __name__ == "__main__":
     unittest.main()

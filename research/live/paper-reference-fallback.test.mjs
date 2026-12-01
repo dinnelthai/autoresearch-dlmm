@@ -24,7 +24,8 @@ test('single and multi reference preference, divergence and confidence margins',
  const single=E.reference({...e,references:[a]},cfg),multi=E.reference({...e,references:[a,b]},cfg);
  assert.equal(single.basis,'SINGLE_POOL');assert.equal(multi.basis,'MULTI_POOL');
  assert.equal(E.reference({...e,references:[a,{...b,price:2}]},cfg).reason,'REFERENCE_DIVERGENCE');
- assert.equal(E.referenceUncertainty({market:{ref:single}},cfg),cfg.uncertaintySol*1.5);
+ assert.equal(E.referenceUncertainty({market:{ref:single}},cfg),cfg.uncertaintySol*1.25);
  assert.equal(E.referenceUncertainty({market:{ref:multi}},cfg),cfg.uncertaintySol);
- assert.equal(E.referenceUncertainty({market:{ref:{confidence:'LOW'}}},cfg),cfg.uncertaintySol*2);
+ assert.equal(E.referenceUncertainty({market:{ref:{confidence:'LOW'}}},cfg),cfg.uncertaintySol*1.5);
+ assert.equal(E.referenceUncertainty({market:{ref:{confidence:'LOW'},paperTargetMode:true}},cfg),cfg.uncertaintySol*1.85);
 });

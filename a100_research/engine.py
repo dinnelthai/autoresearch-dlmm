@@ -156,20 +156,29 @@ def bin_id(c: dict[str, Any], p: float) -> int:
     return _js_round(math.log(p / c["anchorPrice"]) / math.log(1.0 + c["binStepBps"] / 10000.0))
 
 
-def cvar(losses: list[float], beta: float) -> float:
+def cvar(losses: list[float], beta: float, weights_list: list[float] | None = None) -> float:
     if not losses:
         raise ValueError("empty loss sample")
     _finite(beta, "beta", 0.0, 1.0)
     if beta >= 1.0 or any(not math.isfinite(v) or v < 0 for v in losses):
         raise ValueError("invalid loss sample")
-    a = sorted(losses, reverse=True)
-    mass = len(a) * (1.0 - beta)
-    s = 0.0
-    for i, val in enumerate(a):
-        if i >= mass:
+    w = list(weights_list) if weights_list is not None else [1.0 / len(losses)] * len(losses)
+    if len(w) != len(losses) or any(not math.isfinite(v) or v < 0 for v in w):
+        raise ValueError("invalid cvar weights")
+    w_sum = sum(w)
+    if w_sum <= EPS:
+        raise ValueError("invalid cvar weights")
+    pairs = sorted(((l, wi / w_sum) for l, wi in zip(losses, w)), key=lambda x: x[0], reverse=True)
+    tail = 1.0 - beta
+    rem = tail
+    acc = 0.0
+    for l_val, w_val in pairs:
+        if rem <= EPS:
             break
-        s += val * min(1.0, mass - i)
-    return s / mass
+        take = min(w_val, rem)
+        acc += l_val * take
+        rem -= take
+    return acc / tail
 
 
 def balances(s: dict[str, Any]) -> dict[str, float]:
@@ -482,24 +491,57 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
     if not _is_finite_num(m.get("holderOutflow")) or not _is_finite_num(m.get("buyImbalance")):
         flags.append("FLOW_UNKNOWN")
 
-    ps = [x["ref"]["price"] for x in s["history"][-c["regimeLookback"] :]]
+    ref_step_sec = 60.0
+    hist = s["history"][-c["regimeLookback"] :]
+    ps = [x["ref"]["price"] for x in hist]
     returns = [math.log(ps[i + 1] / ps[i]) for i in range(len(ps) - 1)]
+    dts = []
+    for i in range(len(hist) - 1):
+        t0 = hist[i].get("t")
+        t1 = hist[i + 1].get("t")
+        dts.append(float(t1 - t0) if (_is_finite_num(t0) and _is_finite_num(t1) and t1 > t0) else ref_step_sec)
+    total_span_sec = sum(dts) if dts else 0.0
+    expected_span_sec = len(returns) * ref_step_sec
     trend = sum(returns) if returns else 0.0
-    volatility = math.sqrt(sum(r * r for r in returns))
+    raw_volatility = math.sqrt(sum(r * r for r in returns))
+    time_scale = min(2.5, max(0.25, math.sqrt(expected_span_sec / total_span_sec))) if total_span_sec > 0 else 1.0
+    volatility = raw_volatility * time_scale
     path = sum(abs(r) for r in returns)
     efficiency = (abs(trend) / path) if path > EPS else 0.0
+    step_stress = any(r < -c["stressLogReturnThreshold"] * math.sqrt(max(1.0, dts[i]) / ref_step_sec) for i, r in enumerate(returns))
+    cum_stress = False
+    if len(hist) >= 2 and _is_finite_num(hist[-1].get("t")):
+        t_end = hist[-1]["t"]
+        acc = 0.0
+        for i in range(len(returns) - 1, -1, -1):
+            if _is_finite_num(hist[i].get("t")) and (t_end - hist[i]["t"]) > 180:
+                break
+            acc += returns[i]
+            if acc < -1.5 * c["stressLogReturnThreshold"]:
+                cum_stress = True
+                break
 
     mat = markout_summary(s)
-    if mat["bid"]["count"] >= c["toxicMarkoutMinSamples"] and mat["bid"]["bps"] < -c["toxicMarkoutBps"]:
+    proxy = m.get("proxyMarkout") or s.get("proxyMarkout")
+    bid_cnt = mat["bid"]["count"] if mat["bid"]["count"] > 0 else ((proxy or {}).get("bid", {}).get("count", 0))
+    bid_bps = mat["bid"]["bps"] if mat["bid"]["count"] > 0 else ((proxy or {}).get("bid", {}).get("bps"))
+    ask_cnt = mat["ask"]["count"] if mat["ask"]["count"] > 0 else ((proxy or {}).get("ask", {}).get("count", 0))
+    ask_bps = mat["ask"]["bps"] if mat["ask"]["count"] > 0 else ((proxy or {}).get("ask", {}).get("bps"))
+    if bid_cnt >= c["toxicMarkoutMinSamples"] and _is_finite_num(bid_bps) and bid_bps < -c["toxicMarkoutBps"]:
         flags.append("TOXIC_BID")
-    if mat["ask"]["count"] >= c["toxicMarkoutMinSamples"] and mat["ask"]["bps"] < -c["toxicMarkoutBps"]:
+    if ask_cnt >= c["toxicMarkoutMinSamples"] and _is_finite_num(ask_bps) and ask_bps < -c["toxicMarkoutBps"]:
         flags.append("TOXIC_ASK")
+
+    prev_regime = s.get("lastRegime")
+    up_eff_th = c["trendEfficiencyThreshold"] * 0.8 if prev_regime == "UPTREND" else c["trendEfficiencyThreshold"]
+    down_eff_th = c["trendEfficiencyThreshold"] * 0.8 if prev_regime == "DOWNTREND" else c["trendEfficiencyThreshold"]
 
     regime = "HEALTHY_RANGE"
     if (
         "TOKEN_RISK" in flags
         or "EXIT_DEPTH_LOW" in flags
-        or any(r < -c["stressLogReturnThreshold"] for r in returns)
+        or step_stress
+        or cum_stress
     ):
         regime = "STRESS"
     elif not paper and (
@@ -515,9 +557,9 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
         regime = "DISTRIBUTION_RANGE"
     elif "FLOW_LOW" in flags:
         regime = "DEAD_RANGE"
-    elif efficiency > c["trendEfficiencyThreshold"] and trend > c["trendLogReturnThreshold"]:
+    elif efficiency > up_eff_th and trend > c["trendLogReturnThreshold"]:
         regime = "UPTREND"
-    elif efficiency > c["trendEfficiencyThreshold"] and trend < -c["trendLogReturnThreshold"]:
+    elif efficiency > down_eff_th and trend < -c["trendLogReturnThreshold"]:
         regime = "DOWNTREND"
 
     if paper and len(ps) < c["regimeMinObservations"]:
@@ -529,10 +571,12 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
         "features": {
             "trend": trend,
             "volatility": volatility,
+            "rawVolatility": raw_volatility,
             "efficiency": efficiency,
             "buyImbalance": m.get("buyImbalance"),
             "holderOutflow": m.get("holderOutflow"),
             "markout": mat,
+            "spanSeconds": total_span_sec,
         },
         "calibration": "UNCALIBRATED_RULES",
     }
@@ -548,8 +592,9 @@ def reference_uncertainty(s: dict[str, Any], c: dict[str, Any]) -> float:
         or m.get("tokenSafe") is None
         or len(s.get("history", [])) < c["regimeMinObservations"]
     )
-    mult = 2.0 if conf == "LOW" else 1.5 if conf == "MEDIUM" else 1.0
-    return c["uncertaintySol"] * mult * (1.5 if missing else 1.0)
+    conf_mult = 1.5 if conf == "LOW" else 1.25 if conf == "MEDIUM" else 1.0
+    miss_add = 0.35 if missing else 0.0
+    return c["uncertaintySol"] * min(2.0, conf_mult + miss_add)
 
 
 def market_admission(g: dict[str, Any]) -> bool:
@@ -673,9 +718,17 @@ def weights(n: int, shape: str, alpha: float, skew: float = 0.0) -> list[float]:
     return [x / tot for x in raw]
 
 
-def plan_bins(c: dict[str, Any], p: float, bid: float, ask: float, spec: dict[str, Any]) -> list[dict[str, Any]]:
+def plan_bins(
+    c: dict[str, Any],
+    p: float,
+    bid: float,
+    ask: float,
+    spec: dict[str, Any],
+    active_bin_ratio: float | None = None,
+) -> list[dict[str, Any]]:
     mid = bin_id(c, p)
     n = spec["width"]
+    p_mid = price(c, mid)
     wb = weights(n, spec["shape"], spec.get("alphaBid", 0.5), spec.get("skewBid", 0.0))
     wa = weights(n, spec["shape"], spec.get("alphaAsk", 0.5), spec.get("skewAsk", 0.0))
     active = spec.get("active", 0.0)
@@ -690,20 +743,39 @@ def plan_bins(c: dict[str, Any], p: float, bid: float, ask: float, spec: dict[st
         b["y"] += y
         b["liquidity"] = b["x"] * price(c, bid_) + b["y"]
 
+    act_x = ask * active
+    act_y = bid * active
+    if active > 0.0 and _is_finite_num(active_bin_ratio) and 0.0 <= active_bin_ratio <= 1.0:
+        target_val = active * (ask * p_mid + bid)
+        if active_bin_ratio <= EPS:
+            act_y = 0.0
+            act_x = min(ask, target_val / p_mid)
+        elif active_bin_ratio >= 1.0 - EPS:
+            act_x = 0.0
+            act_y = min(bid, target_val)
+        else:
+            max_val = min(target_val, bid / active_bin_ratio, (ask * p_mid) / (1.0 - active_bin_ratio))
+            act_y = max_val * active_bin_ratio
+            act_x = (max_val * (1.0 - active_bin_ratio)) / p_mid
+
+    rem_bid = max(0.0, bid - act_y)
+    rem_ask = max(0.0, ask - act_x)
     ax = [w / price(c, mid + 1 + i) for i, w in enumerate(wa)]
     axs = sum(ax)
     for i in range(n):
-        add(mid - 1 - i, 0.0, bid * (1.0 - active) * wb[i])
-        add(mid + 1 + i, ask * (1.0 - active) * ax[i] / axs, 0.0)
-    add(mid, ask * active, bid * active)
+        add(mid - 1 - i, 0.0, rem_bid * wb[i])
+        add(mid + 1 + i, rem_ask * ax[i] / axs, 0.0)
+    add(mid, act_x, act_y)
     return [b for b in sorted(bmap.values(), key=lambda r: r["id"]) if b["liquidity"] > EPS]
 
 
 def deploy(s: dict[str, Any], c: dict[str, Any], p: float, spec: dict[str, Any]) -> dict[str, float]:
-    cap = bid_cap(s, c, p, plan_bins(c, p, 1.0, 0.0, spec))
+    ratio = (s.get("market") or {}).get("activeBinRatio")
+    ratio_val = float(ratio) if _is_finite_num(ratio) else None
+    cap = bid_cap(s, c, p, plan_bins(c, p, 1.0, 0.0, spec, active_bin_ratio=ratio_val))
     bid = min(spec["bidFraction"] * cap, max(0.0, s["wallet"]["y"] - c["minSolReserve"]))
     ask = s["wallet"]["x"] * spec["askFraction"]
-    bins = plan_bins(c, p, bid, ask, spec)
+    bins = plan_bins(c, p, bid, ask, spec, active_bin_ratio=ratio_val)
     s["wallet"]["y"] -= sum(b["y"] for b in bins)
     s["wallet"]["x"] -= sum(b["x"] for b in bins)
     for b in bins:
@@ -1050,15 +1122,16 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
     amp = int(_clip(_js_round(vol / math.log(step)), 2, 8))
     drift = 1 if g["regime"] == "UPTREND" else (-1 if g["regime"] == "DOWNTREND" else 0)
     steps = c["forecastSteps"]
+    half_step = max(1, _js_round(amp / 2.0))
     patterns = [
-        ("range", lambda i: _js_round(amp * math.sin(i * math.pi / 2.0))),
-        ("up", lambda i: i),
-        ("down", lambda i: -i),
-        ("whipsaw", lambda i: i if i < steps / 2.0 else -i),
-        ("stress", lambda i: -_js_round(i * amp / 2.0)),
+        ("range", 0.30, lambda i: _js_round(amp * math.sin(i * math.pi / 2.0))),
+        ("up", 0.20, lambda i: _js_round(i * half_step / max(1.0, steps / 2.0))),
+        ("down", 0.20, lambda i: -_js_round(i * half_step / max(1.0, steps / 2.0))),
+        ("whipsaw", 0.20, lambda i: i if i <= steps / 2.0 else steps - i),
+        ("stress", 0.10, lambda i: -_js_round(i * amp / 2.0)),
     ]
     out = []
-    for j, (name, fn) in enumerate(patterns):
+    for j, (name, weight, fn) in enumerate(patterns):
         events_list: list[dict[str, Any]] = []
         modeled_vol = 0.0
         missing_liq = 0
@@ -1066,8 +1139,8 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
         missing_crossed = 0
         missing_ids: set[int] = set()
         for i in range(1, steps + 1):
+            prev_offset = 0 if i == 1 else (fn(i - 1) + (drift * (i - 1) if j == 0 else 0))
             cur_offset = fn(i) + (drift * i if j == 0 else 0)
-            prev_offset = fn(i - 1) + (drift * (i - 1) if j == 0 else 0)
             bid = mid + cur_offset
             previous = mid + prev_offset
             px = price(c, bid)
@@ -1109,38 +1182,46 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                 return None
 
             ext = _target_liq(bid)
+            crossed_eligible: list[tuple[int, float]] = []
             for k in range(min(previous, bid) + 1, max(previous, bid)):
                 crossed += 1
                 lv = _target_liq(k)
                 if not _is_finite_num(lv) or lv <= 0:
                     missing_crossed += 1
                     missing_ids.add(k)
+                else:
+                    crossed_eligible.append((k, float(lv)))
             if step_volume <= 0:
                 continue
             if not _is_finite_num(ext) or ext <= 0:
                 missing_liq += 1
                 missing_ids.add(bid)
                 continue
-            qty = step_volume / px
+            fill_bins = crossed_eligible + [(bid, float(ext))]
+            vol_per_bin = step_volume / len(fill_bins)
             side = "LP_SELL" if cur_offset >= prev_offset else "LP_BUY"
-            fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
-            events_list.append(
-                {
-                    "type": "SWAP",
-                    "id": f"f{j}s{i}",
-                    "t": t,
-                    "bin": bid,
-                    "side": side,
-                    "baseQty": qty,
-                    "externalLiquiditySol": ext,
-                    "mmFeeX": fee if side == "LP_BUY" else 0.0,
-                    "mmFeeY": (fee * px) if side == "LP_SELL" else 0.0,
-                }
-            )
+            for b_idx, (fb_id, fb_ext) in enumerate(fill_bins):
+                b_px = price(c, fb_id)
+                qty = vol_per_bin / b_px
+                fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
+                events_list.append(
+                    {
+                        "type": "SWAP",
+                        "id": f"f{j}s{i}_{b_idx}",
+                        "t": t,
+                        "bin": fb_id,
+                        "side": side,
+                        "baseQty": qty,
+                        "externalLiquiditySol": fb_ext,
+                        "mmFeeX": fee if side == "LP_BUY" else 0.0,
+                        "mmFeeY": (fee * b_px) if side == "LP_SELL" else 0.0,
+                    }
+                )
             modeled_vol += step_volume
         out.append(
             {
                 "name": name,
+                "weight": weight,
                 "events": events_list,
                 "volumeDiagnostic": {
                     "flowWindowSeconds": flow_window,
@@ -1345,9 +1426,14 @@ def evaluate(
                 }
             )
 
-        mean = lambda fn: sum(fn(a) for a in out) / len(out)
-        tail = cvar([a["loss"] for a in out], c["beta"])
-        term_cvar = cvar([a["terminalLoss"] for a in out], c["beta"])
+        raw_w = [float(sc["weight"]) if _is_finite_num(sc.get("weight")) and sc["weight"] > 0 else 1.0 / len(scenarios) for sc in scenarios]
+        w_sum = sum(raw_w)
+        norm_w = [wi / w_sum for wi in raw_w]
+        for a_item, wi in zip(out, norm_w):
+            a_item["weight"] = wi
+        mean = lambda fn: sum(fn(a) * wi for a, wi in zip(out, norm_w))
+        tail = cvar([a["loss"] for a in out], c["beta"], norm_w)
+        term_cvar = cvar([a["terminalLoss"] for a in out], c["beta"], norm_w)
         utility = mean(lambda a: a["incrementalAlpha"]) - c["lambda"] * tail - c["kappaSol"] * mean(
             lambda a: (a["ratio"] - c["targetRatio"]) ** 2
         )
@@ -1381,15 +1467,18 @@ def compare_with_hold(candidate: dict[str, Any], hold: dict[str, Any], c: dict[s
     for x, h in zip(candidate["scenarios"], hold["scenarios"]):
         if x["name"] != h["name"]:
             return {"status": "HOLD_COMPARISON_UNAVAILABLE", "eligible": False}
+        w = float(x["weight"]) if _is_finite_num(x.get("weight")) and x["weight"] > 0 else 1.0 / len(candidate["scenarios"])
         rows.append(
             {
                 "name": x["name"],
+                "weight": w,
                 "netPnlDeltaSol": x["pnl"] - h["pnl"],
                 "operationCostDeltaSol": x["cost"] - h["cost"],
                 "feeDeltaSol": x["fee"] - h["fee"],
             }
         )
-    net = sum(r["netPnlDeltaSol"] for r in rows) / len(rows)
+    w_sum = sum(r["weight"] for r in rows)
+    net = sum(r["netPnlDeltaSol"] * r["weight"] for r in rows) / w_sum
     utility_delta = candidate["utility"] - hold["utility"]
     margin = c["minImprovementSol"] + c["uncertaintySol"]
     return {
@@ -1412,7 +1501,7 @@ def candidate_plans(s: dict[str, Any], c: dict[str, Any], mode: str = "adaptive"
         plans.append({"type": "REMOVE_AND_DISPOSE"})
     shapes = ("spot", "curve", "bid_ask", "hybrid", "asymmetric") if mode == "adaptive" else ("asymmetric" if mode == "asymmetric" else mode,)
     widths = (2, 4, 8) if mode == "adaptive" else (4,)
-    sizes = (0.5, 1.0) if mode == "adaptive" else (1.0,)
+    sizes = (0.5, 0.9) if mode == "adaptive" else (1.0,)
     for shape in shapes:
         for width in widths:
             for size in sizes:
@@ -1489,8 +1578,11 @@ def decide(
     g = classify(s, c)
     p = s["market"]["ref"]["price"]
     r = risk(s, c, p)
+    s["lastRegime"] = g["regime"]
     if g["regime"] == "UNKNOWN" and not r["violations"] and "HOLDER_CONCENTRATION" not in g["flags"]:
         return {"action": {"type": "HOLD" if s["bins"] else "NO_LP"}, "reason": "WARMUP_OR_INSUFFICIENT_FEATURES", "regime": g["regime"], "risk": r, "candidates": []}
+    if g["regime"] == "DEAD_RANGE" and not r["violations"] and "HOLDER_CONCENTRATION" not in g["flags"]:
+        return {"action": {"type": "HOLD" if s["bins"] else "NO_LP"}, "reason": "DEAD_RANGE_HOLD_OR_WAIT", "regime": g["regime"], "risk": r, "candidates": []}
     if not market_admission(g):
         return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "MARKET_GATE", "regime": g["regime"], "risk": r, "candidates": []}
     sc = (forecast_fn or forecast)(s, c)
@@ -1508,9 +1600,10 @@ def decide(
     pre_fn = (lambda bins: allocation_filter({"allocation": bins})) if allocation_filter is not None else None
     results = [evaluate(s, c, a, sc, pre_filter=pre_fn) for a in plans]
     base = results[0]
+    eff_c = {**c, "uncertaintySol": reference_uncertainty(s, c)}
     for row in results:
         if row["action"]["type"] == "REPOSITION" and row.get("feasible"):
-            hc = compare_with_hold(row, base, c)
+            hc = compare_with_hold(row, base, eff_c)
             row["holdComparison"] = hc
             if not hc["eligible"]:
                 row["feasible"] = False
@@ -1520,7 +1613,6 @@ def decide(
         return {"action": {"type": "NO_LP"}, "reason": "BASELINE_UNAVAILABLE_NO_DEPLOYMENT", "regime": g["regime"], "risk": r, "candidates": results}
     if not feasible:
         return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "RISK_BLOCKED", "regime": g["regime"], "risk": r, "candidates": results}
-    eff_c = {**c, "uncertaintySol": reference_uncertainty(s, c)}
     best = select_by_utility(results, base, eff_c, require_baseline=not s["bins"])
     if best["action"]["type"] == "REPOSITION" and (
         s["market"]["t"] - s["lastActionTime"] < c["cooldownSeconds"]
