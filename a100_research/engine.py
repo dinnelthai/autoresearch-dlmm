@@ -1735,6 +1735,13 @@ def replay_segment_exact(
     pending_intent: dict[str, Any] | None = None
     forecast_vs_realized: list[tuple[float, float]] = []
     open_forecast_queue: list[tuple[int, float, float]] = []  # (due_t, predicted_fee_y, base_gross_fee_y)
+    # Causal rolling swap markout queue for snapshot-mode proxyMarkout (TOXIC_BID / TOXIC_ASK)
+    swap_cursor = 0
+    pending_swaps: list[tuple[int, int, str, float]] = []  # (due_t, slot, direction, p_exec)
+    matured_bid_marks: list[tuple[int, float]] = []  # (matured_t, bps)
+    matured_ask_marks: list[tuple[int, float]] = []
+    scale_x = 10.0 ** dx
+    scale_y = 10.0 ** dy
 
     prev_snap = first
     for idx, snap in enumerate(snaps):
@@ -1789,6 +1796,55 @@ def replay_segment_exact(
             for bid, b in snap.bins.items()
             if (b.amount_x_raw + b.amount_y_raw) > 0
         }
+        # Compute live Active Bin Y-value ratio for proportional Active Bin adaptation
+        act_bin = snap.bins.get(snap.active_id)
+        active_bin_ratio: float | None = None
+        if act_bin is not None:
+            ax_val = raw_to_human(act_bin.amount_x_raw, dx) * p
+            ay_val = raw_to_human(act_bin.amount_y_raw, dy)
+            if (ax_val + ay_val) > 0:
+                active_bin_ratio = ay_val / (ax_val + ay_val)
+
+        # Advance strictly causal 30s proxy swap markout
+        mk_sec = int(step_cfg["markoutSeconds"])
+        while swap_cursor < len(segment.swaps) and segment.swaps[swap_cursor].slot <= snap.slot:
+            sw = segment.swaps[swap_cursor]
+            swap_cursor += 1
+            if sw.amount_in_raw <= 0 or sw.amount_out_raw <= 0:
+                continue
+            if sw.direction == "X_TO_Y":
+                x_amt = sw.amount_in_raw / scale_x
+                y_amt = sw.amount_out_raw / scale_y
+            else:
+                y_amt = sw.amount_in_raw / scale_y
+                x_amt = sw.amount_out_raw / scale_x
+            if x_amt > 0 and y_amt > 0:
+                pending_swaps.append((sw.block_time + mk_sec, sw.slot, sw.direction, y_amt / x_amt))
+        still_pending_sw: list[tuple[int, int, str, float]] = []
+        for due_t, sw_slot, sw_dir, p_exec in pending_swaps:
+            if snap.t >= due_t and snap.slot > sw_slot:
+                if snap.t - due_t <= int(step_cfg["maxReferenceAge"]):
+                    if sw_dir == "X_TO_Y":
+                        matured_bid_marks.append((snap.t, (p - p_exec) / p_exec * 10000.0))
+                    else:
+                        matured_ask_marks.append((snap.t, (p_exec - p) / p_exec * 10000.0))
+            else:
+                still_pending_sw.append((due_t, sw_slot, sw_dir, p_exec))
+        pending_swaps = still_pending_sw
+        win_cut = snap.t - 240
+        matured_bid_marks = [(mt, mb) for mt, mb in matured_bid_marks if mt >= win_cut]
+        matured_ask_marks = [(mt, mb) for mt, mb in matured_ask_marks if mt >= win_cut]
+        proxy_markout = {
+            "bid": {
+                "count": len(matured_bid_marks),
+                "bps": (sum(mb for _, mb in matured_bid_marks) / len(matured_bid_marks)) if matured_bid_marks else None,
+            },
+            "ask": {
+                "count": len(matured_ask_marks),
+                "bps": (sum(mb for _, mb in matured_ask_marks) / len(matured_ask_marks)) if matured_ask_marks else None,
+            },
+        }
+
         mkt_evt = {
             "type": "MARKET",
             "id": f"snap:{snap.slot}",
@@ -1805,6 +1861,8 @@ def replay_segment_exact(
                 "availableAt": snap.t,
             },
             "exitDepth": snap.exit_depth_y,
+            "activeBinRatio": active_bin_ratio,
+            "proxyMarkout": proxy_markout,
             "tokenSafe": None,
             "holderShare": None,
             "holderOutflow": None,

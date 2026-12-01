@@ -62,8 +62,8 @@ export function previewManagement(model,cfg,market,{asOf,operations=null,positio
   }catch(e){row.feasible=false;row.reason=String(e.message).slice(0,180);}
   result.candidates.push(row);
  }
- const hold=result.candidates.find(r=>r.action.type==='HOLD');
- for(const row of result.candidates){if(!row.feasible||row===hold)continue;row.holdComparison=Engine.compareWithHold(evaluated.get(row),evaluated.get(hold),cfg);if(row.action.type==='REPOSITION'&&!row.holdComparison.eligible){row.feasible=false;row.reason='REPOSITION_NET_ADVANTAGE_NOT_ESTABLISHED';}}
+ const hold=result.candidates.find(r=>r.action.type==='HOLD'),effCfg={...cfg,uncertaintySol:Engine.referenceUncertainty(s,cfg)};
+ for(const row of result.candidates){if(!row.feasible||row===hold)continue;row.holdComparison=Engine.compareWithHold(evaluated.get(row),evaluated.get(hold),effCfg);if(row.action.type==='REPOSITION'&&!row.holdComparison.eligible){row.feasible=false;row.reason='REPOSITION_NET_ADVANTAGE_NOT_ESTABLISHED';}}
  result.costBasis='DECLARED_LOGICAL_OPERATION_AGGREGATE_ALREADY_IN_NET_NAV';
  const protective=result.candidates.filter(r=>r.feasible&&['REDUCE','REMOVE_AND_HOLD'].includes(r.action.type));
  const hardRisk=risk.violations.length>0||!marketOk;
@@ -80,7 +80,7 @@ export function previewManagement(model,cfg,market,{asOf,operations=null,positio
    if(remove){try{const selected={...remove,protectiveExecution:true};if(checkAllocation){const {modelStart,...summary}=checkAllocation(selected);selected.integerMapping=summary;}result.selected=selected;result.reason='VIRTUAL_MARKET_OR_RISK_GATE_REMOVE';}catch(e){result.reason=String(e.message).slice(0,180);result.alerts.push('VIRTUAL_PROTECTION_MAPPING_BLOCKED')}}
   }
  }else if(hold?.feasible){
-  result.selected=Engine.selectByUtility(result.candidates,hold,{...cfg,uncertaintySol:Engine.referenceUncertainty(s,cfg)},{scoreKey:'score'});
+  result.selected=Engine.selectByUtility(result.candidates,hold,effCfg,{scoreKey:'score'});
   result.reason=result.selected===hold?'HOLD_BASELINE_OR_UNCERTAINTY_MARGIN':'RESEARCH_SCENARIO_IMPROVEMENT';
  }else result.reason='HOLD_BASELINE_UNAVAILABLE';
  result.status='RESEARCH_MANAGEMENT_PREVIEW_UNVERIFIED';

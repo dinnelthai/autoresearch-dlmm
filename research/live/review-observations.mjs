@@ -82,7 +82,9 @@ export function targetPoolReference(m,now,maxAgeMs=120000){
   depth+=BigInt(b.amountYRaw);
  }
  assert(finite(price,Number.MIN_VALUE)&&finite(Number(depth)/1e9,0),'PAPER_TARGET_NUMERIC_DOMAIN');
- return {pool:m.pool,price,depth:Number(depth)/1e9,basis:'TARGET_BIN_SNAPSHOT',depthBasis:'OBSERVED_CONTIGUOUS_SOL_WITHIN_200_BPS_GROSS',observedAt:Math.floor(m.receivedAt/1000),availableAt:Math.floor(m.receivedAt/1000)};
+ const actX=/^\d{1,20}$/.test(active?.amountXRaw??'')?Number(active.amountXRaw)/10**m.decimalsX:0,actY=/^\d{1,20}$/.test(active?.amountYRaw??'')?Number(active.amountYRaw)/1e9:0,actTot=actX*price+actY;
+ const activeBinRatio=actTot>0&&Number.isFinite(actY/actTot)?actY/actTot:null;
+ return {pool:m.pool,price,depth:Number(depth)/1e9,activeBinRatio,basis:'TARGET_BIN_SNAPSHOT',depthBasis:'OBSERVED_CONTIGUOUS_SOL_WITHIN_200_BPS_GROSS',observedAt:Math.floor(m.receivedAt/1000),availableAt:Math.floor(m.receivedAt/1000)};
 }
 export function collectedPaperObservation({m,reference,external,holder,history,now=Date.now(),maxAgeMs=120000}){
  const h=featureProjection(holder,m,now,maxAgeMs),flow=boundedSwapObservation(history,m.pool,now,maxAgeMs,{recentOnly:true});
@@ -103,7 +105,7 @@ export function collectedPaperObservation({m,reference,external,holder,history,n
  if(!referenceEvidence)referenceEvidence={source:'TARGET_BIN_SNAPSHOT',capture:m.capture,sha256:m.rawHash};
  const buy=BigInt(flow?.buyLamports??'0'),sell=BigInt(flow?.sellLamports??'0'),gross=buy+sell;
  const t=Math.floor(now/1000);
- return {basis:PAPER_OBSERVATION_BASIS,slot:m.slot,marketRawHash:m.rawHash,receivedAt:now,evidence:{reference:referenceEvidence,holder:h?.evidenceHash??null,history:flow?.capture??null,flowSample:flow?{...flow,coverageVerified:false}:null},event:{type:'MARKET',id:'collected:'+m.rawHash,t,pool:m.pool,references:refs,targetReference,paperTargetMode:true,tokenSafe:Array.isArray(h?.safety?.flags)?h.safety.flags.length===0&&h.safety.mintAuthorityRevoked===true&&h.safety.freezeAuthorityRevoked===true:null,holderShare:h?.distribution?.supplyConserved?h.distribution.topShare:null,holderOutflow:h?.cohort?.netDecreaseShare??null,buyImbalance:gross>0n?Number((buy-sell)*1000000n/gross)/1000000:null,flowSol:gross>0n?Number(gross)/1e9:null,flowWindowSeconds:gross>0n?Math.ceil(maxAgeMs/1000):null,exitDepth:targetReference.depth}};
+ return {basis:PAPER_OBSERVATION_BASIS,slot:m.slot,marketRawHash:m.rawHash,receivedAt:now,evidence:{reference:referenceEvidence,holder:h?.evidenceHash??null,history:flow?.capture??null,flowSample:flow?{...flow,coverageVerified:false}:null},event:{type:'MARKET',id:'collected:'+m.rawHash,t,pool:m.pool,references:refs,targetReference,paperTargetMode:true,tokenSafe:Array.isArray(h?.safety?.flags)?h.safety.flags.length===0&&h.safety.mintAuthorityRevoked===true&&h.safety.freezeAuthorityRevoked===true:null,holderShare:h?.distribution?.supplyConserved?h.distribution.topShare:null,holderOutflow:h?.cohort?.netDecreaseShare??null,buyImbalance:gross>0n?Number((buy-sell)*1000000n/gross)/1000000:null,flowSol:gross>0n?Number(gross)/1e9:null,flowWindowSeconds:gross>0n?Math.ceil(maxAgeMs/1000):null,exitDepth:targetReference.depth,activeBinRatio:targetReference.activeBinRatio??null}};
 }
 // Build a current pool observation every accounting tick, independently of enrichment RPC.
 export function paperTickObservation(m,asOfMs,enrichment,maxAgeMs=120000){

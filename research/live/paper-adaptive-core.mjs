@@ -37,7 +37,11 @@ export function restoreVirtualModel({state,row,snapshot,reviewed}){
  model.claimed={x:rawHuman(row.claimedFeeXRaw??'0',i.sides[0].decimals),y:rawHuman(row.claimedFeeYRaw??'0',9)};
  model.feesEarned={x:model.claimed.x+model.pendingFees.x,y:model.claimed.y+model.pendingFees.y};
  model.lastActionTime=row.lastActionTime??Math.floor(state.frozenAt/1000);model.rebalances=row.rebalances??0;model.rebalanceTurnover=rawHuman(row.turnoverYRaw??'0',9);
- model.history=observations.slice(0,-1);E.event(model,cfg,{...latest,id:'virtual-market:'+latest.id});
+ const actBin=map.get(i.activeId),actX=actBin?rawHuman(actBin.amountXRaw,i.sides[0].decimals):0,actY=actBin?rawHuman(actBin.amountYRaw,9):0,actTot=actX*latest.ref.price+actY;
+ const activeBinRatio=actTot>0&&Number.isFinite(actY/actTot)?actY/actTot:(latest.activeBinRatio??null);
+ model.lastRegime=state.observationLog?.market?.regime??null;
+ if(latest.proxyMarkout)model.proxyMarkout=latest.proxyMarkout;
+ model.history=observations.slice(0,-1);E.event(model,cfg,{...latest,activeBinRatio,id:'virtual-market:'+latest.id});
  const bins=[...map.values()],external=bins.flatMap(b=>{const x=rawHuman(b.amountXRaw,i.sides[0].decimals),y=rawHuman(b.amountYRaw,9);return x+y>0?[{id:b.binId,externalLiquiditySol:x*E.price(cfg,b.binId)+y}]:[]});
  if(external.length)E.event(model,cfg,{type:'POOL_STATE',id:'virtual-pool:'+i.rawHash,t:latest.t,bins:external});
  // The position is marked at the capture/analysis boundary, not the older quote timestamp.
