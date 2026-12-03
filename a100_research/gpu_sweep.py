@@ -273,6 +273,10 @@ def screen_configs_gpu(
         t_kap = xp.tensor(kap, device=dev, dtype=dtype)
         t_tgt = xp.tensor(tgt, device=dev, dtype=dtype)
         t_margin = xp.tensor(min_imp + 1.85 * unc, device=dev, dtype=dtype)
+        t_zero = xp.tensor(0.0, device=dev, dtype=dtype)
+        t_one = xp.tensor(1.0, device=dev, dtype=dtype)
+        t_tail = xp.tensor(0.15, device=dev, dtype=dtype)
+        t_neg_inf = xp.tensor(-1e18, device=dev, dtype=dtype)
     else:
         t_lam, t_kap, t_tgt, t_margin = lam, kap, tgt, (min_imp + 1.85 * unc)
 
@@ -387,14 +391,14 @@ def screen_configs_gpu(
                     s1 = d_sup[t_idx].unsqueeze(0)
                     has_sh = (shares > 0) & (s0 > 0) & (s1 > 0)
                     s_sum = s0 + s1
-                    disc = xp.where(has_sh, s_sum / xp.clamp(s_sum + 2.0 * shares, min=1e-12), 0.0)
+                    disc = xp.where(has_sh, s_sum / xp.clamp(s_sum + 2.0 * shares, min=1e-12), t_zero)
                     dfx = xp.clamp(d_fg_x[t_idx] - d_fg_x[t_idx - 1], min=0.0).unsqueeze(0)
                     dfy = xp.clamp(d_fg_y[t_idx] - d_fg_y[t_idx - 1], min=0.0).unsqueeze(0)
                     # Convert raw supply * (delta_growth / 2^64) -> human fees via / (2^64 * scale)
                     pending_fx = pending_fx + xp.sum(shares * disc * dfx, dim=1) / (Q64_FLOAT * data["scale_x"])
                     pending_fy = pending_fy + xp.sum(shares * disc * dfy, dim=1) / (Q64_FLOAT * data["scale_y"])
-                    princ_x = xp.sum(xp.where(s1 > 0, shares * d_amt_x[t_idx].unsqueeze(0) / xp.clamp(s1, min=1e-12), 0.0), dim=1)
-                    princ_y = xp.sum(xp.where(s1 > 0, shares * d_amt_y[t_idx].unsqueeze(0) / xp.clamp(s1, min=1e-12), 0.0), dim=1)
+                    princ_x = xp.sum(xp.where(s1 > 0, shares * d_amt_x[t_idx].unsqueeze(0) / xp.clamp(s1, min=1e-12), t_zero), dim=1)
+                    princ_y = xp.sum(xp.where(s1 > 0, shares * d_amt_y[t_idx].unsqueeze(0) / xp.clamp(s1, min=1e-12), t_zero), dim=1)
                 else:
                     s0 = d_sup[t_idx - 1][None, :]
                     s1 = d_sup[t_idx][None, :]
@@ -532,48 +536,49 @@ def screen_configs_gpu(
                 # Participation share in each bin [B, C, R]
                 bin_liq_y = r_ax * r_bp + r_ay
                 pos_liq_y = dep_x * r_bp + dep_y
-                part_share = xp.where(bin_liq_y.view(1, 1, -1) > 0, pos_liq_y / (bin_liq_y.view(1, 1, -1) + pos_liq_y), 0.0)
+                part_share = xp.where(bin_liq_y.view(1, 1, -1) > 0, pos_liq_y / (bin_liq_y.view(1, 1, -1) + pos_liq_y), t_zero)
                 # Expected fee capture over excursion cone [B, C] (rewards concentration inside +-amp)
                 d_step_vol = xp.tensor(step_vol_y * fee_rate, device=dev, dtype=dtype).view(B, 1)
                 d_amp = xp.tensor(amp, device=dev, dtype=dtype).view(B, 1)
                 abs_offs = xp.tensor(np.abs(rel_offs_sub).astype(np.float64), device=dev, dtype=dtype).view(1, 1, -1)
                 cone_norm = xp.clamp(2.0 * d_amp.unsqueeze(2), min=2.0)
-                visit_w = xp.where(abs_offs <= d_amp.unsqueeze(2), 1.0, 0.15) / cone_norm
-                hit_frac = xp.sum(xp.where(pos_liq_y > 0, part_share * visit_w, 0.0), dim=2)
+                visit_w = xp.where(abs_offs <= d_amp.unsqueeze(2), t_one, t_tail) / cone_norm
+                hit_frac = xp.sum(xp.where(pos_liq_y > 0, part_share * visit_w, t_zero), dim=2)
                 exp_fee = d_step_vol * hit_frac
                 # Benchmark-matched incremental LP alpha shortfall proxy (no underlying HODL beta penalty)
                 stress_move = xp.clamp(1.5 * d_amp * (step_ratio - 1.0), max=0.5)
                 bid_tot = xp.sum(dep_y, dim=2)
                 ask_tot = xp.sum(dep_x, dim=2) * px
                 alpha_loss = xp.maximum(0.5 * bid_tot * stress_move, 0.25 * ask_tot * stress_move) + op_cost
-                term_ratio = xp.where(nav_v.view(B, 1) > 1e-9, (ask_tot + bid_tot * 0.3) / nav_v.view(B, 1), 0.0)
+                term_ratio = xp.where(nav_v.view(B, 1) > 1e-9, (ask_tot + bid_tot * 0.3) / nav_v.view(B, 1), t_zero)
                 exp_il = 0.25 * (bid_tot + ask_tot) * (stress_move ** 2)
                 cand_util = (exp_fee - exp_il - op_cost) - t_lam.view(B, 1) * alpha_loss - t_kap.view(B, 1) * ((term_ratio - t_tgt.view(B, 1)) ** 2)
                 # Mask empty candidates
                 has_dep = (bid_tot + ask_tot) > 1e-6
-                cand_util = xp.where(has_dep, cand_util, -1e18)
+                cand_util = xp.where(has_dep, cand_util, t_neg_inf)
                 best_u, best_ci = xp.max(cand_util, dim=1)
 
                 # Compare against baseline (HOLD/NO_LP has ~0 incremental utility)
-                can_act = xp.tensor(admitted, device=dev, dtype=xp.bool_) & (xp.tensor(ts, device=dev, dtype=dtype) - last_act_t >= d_cool) & (rebalances < max_reb) & (best_u > t_margin)
+                t_ts = xp.tensor(ts, device=dev, dtype=dtype)
+                can_act = xp.tensor(admitted, device=dev, dtype=xp.bool) & (t_ts - last_act_t >= d_cool) & (rebalances < max_reb) & (best_u > t_margin)
                 # Exit on stress
-                must_exit = xp.tensor(stress_flag, device=dev, dtype=xp.bool_) & is_open
+                must_exit = xp.tensor(stress_flag, device=dev, dtype=xp.bool) & is_open
                 # Apply exits
                 wallet_x = xp.where(must_exit, tot_x, wallet_x)
                 wallet_y = xp.where(must_exit, xp.clamp(tot_y - op_cost, min=0.0), wallet_y)
                 cost_y = xp.where(must_exit, cost_y + op_cost, cost_y)
                 realized_fee_y = xp.where(must_exit, realized_fee_y + pending_fx * px + pending_fy, realized_fee_y)
-                pending_fx = xp.where(must_exit, 0.0, pending_fx)
-                pending_fy = xp.where(must_exit, 0.0, pending_fy)
-                shares = xp.where(must_exit.unsqueeze(1), 0.0, shares)
-                last_act_t = xp.where(must_exit, ts, last_act_t)
+                pending_fx = xp.where(must_exit, t_zero, pending_fx)
+                pending_fy = xp.where(must_exit, t_zero, pending_fy)
+                shares = xp.where(must_exit.unsqueeze(1), t_zero, shares)
+                last_act_t = xp.where(must_exit, t_ts, last_act_t)
 
                 # Apply OPEN / REPOSITION where can_act and not is_open (or significant reposition)
                 do_open = can_act & (~must_exit) & ((~is_open) | (best_u > t_margin * 2.0))
                 if xp.any(do_open):
                     sel_dx = xp.gather(dep_x, 1, best_ci.view(B, 1, 1).expand(B, 1, len(cols_idx))).squeeze(1)
                     sel_dy = xp.gather(dep_y, 1, best_ci.view(B, 1, 1).expand(B, 1, len(cols_idx))).squeeze(1)
-                    new_sh_sub = xp.where(r_ax.unsqueeze(0) > 0, r_sup.unsqueeze(0) * sel_dx / xp.clamp(r_ax.unsqueeze(0), min=1e-12), xp.where(r_ay.unsqueeze(0) > 0, r_sup.unsqueeze(0) * sel_dy / xp.clamp(r_ay.unsqueeze(0), min=1e-12), 0.0))
+                    new_sh_sub = xp.where(r_ax.unsqueeze(0) > 0, r_sup.unsqueeze(0) * sel_dx / xp.clamp(r_ax.unsqueeze(0), min=1e-12), xp.where(r_ay.unsqueeze(0) > 0, r_sup.unsqueeze(0) * sel_dy / xp.clamp(r_ay.unsqueeze(0), min=1e-12), t_zero))
                     # Build full [B, M] new shares
                     new_sh_full = xp.zeros((B, M), device=dev, dtype=dtype)
                     col_t = xp.tensor(cols_idx, device=dev, dtype=xp.int64)
@@ -585,11 +590,11 @@ def screen_configs_gpu(
                     wallet_y = xp.where(do_open, xp.clamp(tot_y - used_y - op_cost, min=0.0), wallet_y)
                     cost_y = xp.where(do_open, cost_y + op_cost, cost_y)
                     realized_fee_y = xp.where(do_open, realized_fee_y + pending_fx * px + pending_fy, realized_fee_y)
-                    pending_fx = xp.where(do_open, 0.0, pending_fx)
-                    pending_fy = xp.where(do_open, 0.0, pending_fy)
+                    pending_fx = xp.where(do_open, t_zero, pending_fx)
+                    pending_fy = xp.where(do_open, t_zero, pending_fy)
                     shares = xp.where(do_open.unsqueeze(1), new_sh_full, shares)
                     rebalances = xp.where(do_open & was_open, rebalances + 1, rebalances)
-                    last_act_t = xp.where(do_open, ts, last_act_t)
+                    last_act_t = xp.where(do_open, t_ts, last_act_t)
             else:
                 avail_y = np.maximum(0.0, tot_y - min_res - op_cost)
                 avail_x = tot_x
@@ -662,8 +667,8 @@ def screen_configs_gpu(
         hodl_end = init_x * p_end + init_y
         if use_torch:
             s_last = d_sup[-1].unsqueeze(0)
-            princ_x = xp.sum(xp.where(s_last > 0, shares * d_amt_x[-1].unsqueeze(0) / xp.clamp(s_last, min=1e-12), 0.0), dim=1)
-            princ_y = xp.sum(xp.where(s_last > 0, shares * d_amt_y[-1].unsqueeze(0) / xp.clamp(s_last, min=1e-12), 0.0), dim=1)
+            princ_x = xp.sum(xp.where(s_last > 0, shares * d_amt_x[-1].unsqueeze(0) / xp.clamp(s_last, min=1e-12), t_zero), dim=1)
+            princ_y = xp.sum(xp.where(s_last > 0, shares * d_amt_y[-1].unsqueeze(0) / xp.clamp(s_last, min=1e-12), t_zero), dim=1)
             end_nav = (wallet_x + princ_x + pending_fx) * p_end + (wallet_y + princ_y + pending_fy)
             alpha_pct = ((end_nav - hodl_end) / init_nav * 100.0).detach().cpu().numpy()
             dd_pct = (max_dd * 100.0).detach().cpu().numpy()

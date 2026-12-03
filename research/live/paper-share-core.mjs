@@ -12,10 +12,12 @@ export function proportionalShare(bin,deposit,activeId){
  assert(Number.isSafeInteger(bin.binId)&&bin.binId===deposit.binId&&Number.isSafeInteger(activeId)&&s>0n&&p>0n&&dx+dy>0n,'PAPER_SHARE_EMPTY_BIN_OR_DEPOSIT');
  assert([2,3].includes(bin.version)&&orders.every(k=>bin.version===2?bin[k]===null:raw(bin[k],64)===0n),'PAPER_SHARE_ORDER_STATE');
  assert(!(bin.binId<activeId&&(x>0n||dx>0n))&&!(bin.binId>activeId&&(y>0n||dy>0n)),'PAPER_SHARE_WRONG_SIDE');
- // Deposit must be exactly proportional to external principal. Reject mixed active-bin imbalance;
- // never invent internal swap, composition fee, or share minting behavior.
- assert(x+y>0n&&dx*y===dy*x&&(x>0n||dx===0n)&&(y>0n||dy===0n),'PAPER_SHARE_NONPROPORTIONAL_DEPOSIT');
- const share=x>0n?s*dx/x:s*dy/y;
+ // Deposit must match external principal ratio within <=1 raw unit of integer floor rounding.
+ // Reject mixed active-bin imbalance; never invent internal swap, composition fee, or share minting behavior.
+ const diff=dx*y>=dy*x?dx*y-dy*x:dy*x-dx*y,tol=x>0n&&y>0n?(x>=y?x:y):0n;
+ assert(x+y>0n&&(x>0n||dx===0n)&&(y>0n||dy===0n)&&(x===0n||y===0n?dx*y===dy*x:dx>0n&&dy>0n&&diff<=tol),'PAPER_SHARE_NONPROPORTIONAL_DEPOSIT');
+ const sx=x>0n?s*dx/x:null,sy=y>0n?s*dy/y:null;
+ const share=sx!==null&&sy!==null?(sx<=sy?sx:sy):(sx??sy);
  assert(share>0n&&share*10n<=s&&s+share<(1n<<128n),'PAPER_SHARE_LIMIT_OR_DUST');
  const principalX=share*(x+dx)/(s+share),principalY=share*(y+dy)/(s+share);
  assert(principalX<=dx&&principalY<=dy,'PAPER_SHARE_PRINCIPAL_DOMAIN');

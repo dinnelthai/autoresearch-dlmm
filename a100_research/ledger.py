@@ -127,11 +127,19 @@ def proportional_share(
         and not (bin_state.bin_id > active_id and (y > 0 or dy > 0)),
         "PAPER_SHARE_WRONG_SIDE",
     )
+    diff = abs(dx * y - dy * x)
+    tol = max(x, y) if (x > 0 and y > 0) else 0
     _assert(
-        (x + y) > 0 and dx * y == dy * x and (x > 0 or dx == 0) and (y > 0 or dy == 0),
+        (x + y) > 0
+        and (x > 0 or dx == 0)
+        and (y > 0 or dy == 0)
+        and ((dx * y == dy * x) if (x == 0 or y == 0) else (dx > 0 and dy > 0 and diff <= tol)),
         "PAPER_SHARE_NONPROPORTIONAL_DEPOSIT",
     )
-    share = (s * dx // x) if x > 0 else (s * dy // y)
+    if x > 0 and y > 0:
+        share = min(s * dx // x, s * dy // y)
+    else:
+        share = (s * dx // x) if x > 0 else (s * dy // y)
     _assert(share > 0 and share * 10 <= s and (s + share) < (1 << 128), "PAPER_SHARE_LIMIT_OR_DUST")
     cap = scaled_float(max_bin_share, 9)
     _assert(0 < cap and share * CAP_SCALE <= cap * (s + share), "PAPER_SHARE_CONFIGURED_LIMIT")
