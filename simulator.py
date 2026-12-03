@@ -76,6 +76,8 @@ class BacktestState:
     """Tracks running state during a backtest."""
     total_fees_usd: float = 0.0
     total_il_usd: float = 0.0
+    realized_il_usd: float = 0.0
+    initial_price: float = 0.0
     num_rebalances: int = 0
     candles_in_range: int = 0
     candles_total: int = 0
@@ -131,35 +133,37 @@ def simulate_candle_fees(state, pool, price_open, price_close,
     return total_fees
 
 
+def compute_position_il_usd(pos: Optional[Position], current_price: float) -> float:
+    """State-consistent DLMM bin-by-bin divergence loss relative to entry center_price."""
+    if pos is None or pos.bin_liquidity is None or pos.center_price <= 0 or current_price <= 0:
+        return 0.0
+    p0 = float(pos.center_price)
+    px = float(current_price)
+    bp = pos.bin_prices
+    liq = pos.bin_liquidity
+    # Bid bins (bp < p0) hold quote; if crossed downward (px < bp), converted to base at bp.
+    bid_crossed = (bp < p0 - 1e-12) & (px < bp)
+    bid_il = float(np.sum(liq[bid_crossed] * (1.0 - px / bp[bid_crossed])))
+    # Ask bins (bp > p0) hold base (liq / p0); if crossed upward (px > bp), sold to quote at bp.
+    ask_crossed = (bp > p0 + 1e-12) & (px > bp)
+    ask_il = float(np.sum(liq[ask_crossed] * ((px - bp[ask_crossed]) / p0)))
+    # Center active bin (bp ~= p0) starts 50/50 and converts fully across p0.
+    act_mask = np.abs(bp - p0) <= 1e-12
+    act_il = float(np.sum(0.5 * liq[act_mask] * abs(px - p0) / p0))
+    return max(0.0, bid_il + ask_il + act_il)
+
+
 def simulate_candle_il(state, pool, price_open, price_close) -> float:
-    """Simulate impermanent loss for one price leg."""
-    pos = state.position
-    if pos is None or pos.bin_liquidity is None:
-        return 0.0
-
-    price_min = min(price_open, price_close)
-    price_max = max(price_open, price_close)
-
-    bins_crossed = np.where(
-        (pos.bin_prices >= price_min) & (pos.bin_prices <= price_max)
-    )[0]
-
-    if len(bins_crossed) == 0:
-        return 0.0
-
-    total_il = 0.0
-    price_move_pct = abs(pool.bin_step_bps / 10_000)
-    for bin_idx in bins_crossed:
-        il_per_bin = pos.bin_liquidity[bin_idx] * (price_move_pct ** 2) / 4
-        total_il += il_per_bin
-
-    return total_il
+    """Compute current position's unrealized divergence loss at price_close."""
+    return compute_position_il_usd(state.position, price_close)
 
 
 def estimate_portfolio_value(state, current_price) -> float:
     if state.position is None:
         return 0.0
-    value = state.position.capital_usd + state.total_fees_usd - abs(state.total_il_usd)
+    p_init = state.initial_price if state.initial_price > 0 else state.position.center_price
+    hodl_value = state.position.capital_usd * (0.5 + 0.5 * (current_price / p_init)) if p_init > 0 else state.position.capital_usd
+    value = hodl_value + state.total_fees_usd - abs(state.total_il_usd)
     return max(value, 0.0)
 
 
@@ -173,7 +177,8 @@ def run_backtest(candles, pool, strategy_fn, initial_capital=1000.0,
         "center_price", "num_bins", "shape", "capital_usd" (if rebalance)
     """
     state = BacktestState()
-    first_price = candles.iloc[0]["close"]
+    first_price = float(candles.iloc[0]["close"])
+    state.initial_price = first_price
 
     initial_decision = strategy_fn(state, pool, candles.iloc[0], 0)
     pos = Position(
@@ -186,40 +191,47 @@ def run_backtest(candles, pool, strategy_fn, initial_capital=1000.0,
     state.position = pos
 
     has_volume = "volume" in candles.columns and candles["volume"].notna().any()
+    prev_total_il = 0.0
 
     for i in range(1, len(candles)):
         row = candles.iloc[i]
         state.candles_total += 1
 
-        price_open = row["open"]
-        price_close = row["close"]
-        price_high = row["high"]
-        price_low = row["low"]
-        volume = row["volume"] if has_volume else tvl_estimate_usd * 0.01
+        price_open = float(row["open"])
+        price_close = float(row["close"])
+        price_high = float(row["high"])
+        price_low = float(row["low"])
+        volume = float(row["volume"]) if has_volume else tvl_estimate_usd * 0.01
 
         if state.position.is_in_range(price_close):
             state.candles_in_range += 1
 
-        # Simulate O→H→L→C price path
+        # Simulate O→H→L→C price path for fee accrual
         fees = 0.0
-        il = 0.0
         for p1, p2, vol_share in [(price_open, price_high, 0.5),
                                     (price_high, price_low, 0.3),
                                     (price_low, price_close, 0.2)]:
             fees += simulate_candle_fees(state, pool, p1, p2,
                                           volume * vol_share, tvl_estimate_usd)
-            il += simulate_candle_il(state, pool, p1, p2)
 
+        unrealized_il = compute_position_il_usd(state.position, price_close)
         state.total_fees_usd += fees
-        state.total_il_usd += il
+        state.total_il_usd = state.realized_il_usd + unrealized_il
+        il_delta = state.total_il_usd - prev_total_il
+        prev_total_il = state.total_il_usd
         state.fee_log.append(fees)
-        state.il_log.append(il)
+        state.il_log.append(il_delta)
         state.portfolio_value_log.append(estimate_portfolio_value(state, price_close))
 
         decision = strategy_fn(state, pool, row, i)
         action = decision.get("action", "hold")
 
         if action == "rebalance":
+            # Lock in divergence loss of old position plus 5 bps half-notional rebalance friction
+            rebalance_friction_usd = state.position.capital_usd * 0.5 * 0.0005
+            state.realized_il_usd += unrealized_il + rebalance_friction_usd
+            state.total_il_usd = state.realized_il_usd
+            prev_total_il = state.total_il_usd
             new_pos = Position(
                 center_price=decision.get("center_price", price_close),
                 num_bins=decision.get("num_bins", state.position.num_bins),
@@ -251,7 +263,7 @@ def run_backtest(candles, pool, strategy_fn, initial_capital=1000.0,
         "num_rebalances": state.num_rebalances,
         "time_in_range_pct": (state.candles_in_range / max(state.candles_total, 1)) * 100,
         "hours_elapsed": hours,
-        "final_portfolio_value_usd": estimate_portfolio_value(state, candles.iloc[-1]["close"]),
+        "final_portfolio_value_usd": estimate_portfolio_value(state, float(candles.iloc[-1]["close"])),
         "fee_log": state.fee_log,
         "il_log": state.il_log,
         "rebalance_log": state.rebalance_log,

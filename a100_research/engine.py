@@ -346,35 +346,6 @@ def reference(e: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
     refs = e.get("references")
     if not isinstance(refs, list):
         return {"valid": False, "reason": "MISSING_REFERENCES"}
-    if e.get("paperTargetMode") is True:
-        r = e.get("targetReference")
-        if (
-            not r
-            or r.get("pool") != e.get("pool")
-            or r.get("basis") != "TARGET_BIN_SNAPSHOT"
-            or not isinstance(r.get("price"), (int, float))
-            or not math.isfinite(r["price"])
-            or r["price"] <= 0
-            or not isinstance(r.get("depth"), (int, float))
-            or not math.isfinite(r["depth"])
-            or r["depth"] < 0.0
-            or not isinstance(r.get("observedAt"), (int, float))
-            or not isinstance(r.get("availableAt"), (int, float))
-            or r["observedAt"] > r["availableAt"]
-            or r["availableAt"] > e["t"]
-            or r["observedAt"] < e["t"] - c["maxReferenceAge"]
-        ):
-            return {"valid": False, "reason": "REFERENCE_UNAVAILABLE"}
-        return {
-            "valid": True,
-            "price": float(r["price"]),
-            "depth": float(r["depth"]),
-            "pools": [e["pool"]],
-            "basis": "TARGET_POOL",
-            "confidence": "LOW",
-            "divergence": None,
-            "expiresAt": r["observedAt"] + c["maxReferenceAge"],
-        }
     rs = []
     for r in refs:
         obs_at = r.get("observedAt", r.get("availableAt"))
@@ -401,7 +372,7 @@ def reference(e: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
     for r in sorted(rs, key=lambda x: x["availableAt"]):
         uniq_map[r["pool"]] = r
     uniq = list(uniq_map.values())
-    if e.get("paperTargetMode") is True or not uniq:
+    if e.get("paperTargetMode") is True:
         r = e.get("targetReference")
         if (
             not r
@@ -412,7 +383,74 @@ def reference(e: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
             or r["price"] <= 0
             or not isinstance(r.get("depth"), (int, float))
             or not math.isfinite(r["depth"])
-            or r["depth"] < (0.0 if e.get("paperTargetMode") is True else c["minDepthSol"])
+            or r["depth"] < 0.0
+            or not isinstance(r.get("observedAt"), (int, float))
+            or not isinstance(r.get("availableAt"), (int, float))
+            or r["observedAt"] > r["availableAt"]
+            or r["availableAt"] > e["t"]
+            or r["observedAt"] < e["t"] - c["maxReferenceAge"]
+        ):
+            return {"valid": False, "reason": "REFERENCE_UNAVAILABLE"}
+        if uniq:
+            ps_ind = [float(u["price"]) for u in uniq]
+            indep_depth = sum(float(u["depth"]) for u in uniq)
+            if math.isfinite(indep_depth) and indep_depth > 0:
+                indep_price = sum(float(u["price"]) * (float(u["depth"]) / indep_depth) for u in uniq)
+                if math.isfinite(indep_price) and indep_price > 0:
+                    internal_spread = (max(ps_ind) - min(ps_ind)) / indep_price
+                    target_div = abs(float(r["price"]) - indep_price) / indep_price
+                    if internal_spread <= c["maxReferenceDivergence"] and target_div <= c["maxReferenceDivergence"]:
+                        return {
+                            "valid": True,
+                            "price": float(r["price"]),
+                            "referencePrice": indep_price,
+                            "depth": float(r["depth"]),
+                            "referenceDepth": indep_depth,
+                            "pools": [e["pool"], *[u["pool"] for u in uniq]],
+                            "basis": "TARGET_CORROBORATED_MULTI" if len(uniq) > 1 else "TARGET_CORROBORATED_SINGLE",
+                            "confidence": "HIGHER" if len(uniq) > 1 else "MEDIUM",
+                            "divergence": target_div,
+                            "referenceDivergent": False,
+                            "expiresAt": min(
+                                [r["observedAt"] + c["maxReferenceAge"]]
+                                + [u.get("observedAt", u["availableAt"]) + c["maxReferenceAge"] for u in uniq]
+                            ),
+                        }
+                    return {
+                        "valid": True,
+                        "price": float(r["price"]),
+                        "referencePrice": indep_price,
+                        "depth": float(r["depth"]),
+                        "pools": [e["pool"]],
+                        "basis": "TARGET_POOL",
+                        "confidence": "LOW",
+                        "divergence": target_div,
+                        "referenceDivergent": True,
+                        "expiresAt": r["observedAt"] + c["maxReferenceAge"],
+                    }
+        return {
+            "valid": True,
+            "price": float(r["price"]),
+            "depth": float(r["depth"]),
+            "pools": [e["pool"]],
+            "basis": "TARGET_POOL",
+            "confidence": "LOW",
+            "divergence": None,
+            "referenceDivergent": False,
+            "expiresAt": r["observedAt"] + c["maxReferenceAge"],
+        }
+    if not uniq:
+        r = e.get("targetReference")
+        if (
+            not r
+            or r.get("pool") != e.get("pool")
+            or r.get("basis") != "TARGET_BIN_SNAPSHOT"
+            or not isinstance(r.get("price"), (int, float))
+            or not math.isfinite(r["price"])
+            or r["price"] <= 0
+            or not isinstance(r.get("depth"), (int, float))
+            or not math.isfinite(r["depth"])
+            or r["depth"] < c["minDepthSol"]
             or not isinstance(r.get("observedAt"), (int, float))
             or not isinstance(r.get("availableAt"), (int, float))
             or r["observedAt"] > r["availableAt"]
@@ -584,7 +622,9 @@ def classify(s: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
 
 def reference_uncertainty(s: dict[str, Any], c: dict[str, Any]) -> float:
     m = s.get("market") or {}
-    conf = (m.get("ref") or {}).get("confidence")
+    ref = m.get("ref") or {}
+    conf = ref.get("confidence")
+    divergent = ref.get("referenceDivergent") is True
     missing = m.get("paperTargetMode") is True and (
         not _is_finite_num(m.get("holderShare"))
         or not _is_finite_num(m.get("holderOutflow"))
@@ -594,7 +634,8 @@ def reference_uncertainty(s: dict[str, Any], c: dict[str, Any]) -> float:
     )
     conf_mult = 1.5 if conf == "LOW" else 1.25 if conf == "MEDIUM" else 1.0
     miss_add = 0.35 if missing else 0.0
-    return c["uncertaintySol"] * min(2.0, conf_mult + miss_add)
+    div_add = 0.5 if divergent else 0.0
+    return c["uncertaintySol"] * min(2.0, conf_mult + miss_add + div_add)
 
 
 def market_admission(g: dict[str, Any]) -> bool:
@@ -1123,12 +1164,22 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
     drift = 1 if g["regime"] == "UPTREND" else (-1 if g["regime"] == "DOWNTREND" else 0)
     steps = c["forecastSteps"]
     half_step = max(1, _js_round(amp / 2.0))
+    half_n = max(1.0, steps / 2.0)
+    rem_n = max(1.0, steps - half_n)
+    stress_end = max(2, _js_round(amp * 1.5))
+    drift_off = lambda i: drift * _js_round(i * half_step / steps)
     patterns = [
         ("range", 0.30, lambda i: _js_round(amp * math.sin(i * math.pi / 2.0))),
-        ("up", 0.20, lambda i: _js_round(i * half_step / max(1.0, steps / 2.0))),
-        ("down", 0.20, lambda i: -_js_round(i * half_step / max(1.0, steps / 2.0))),
-        ("whipsaw", 0.20, lambda i: i if i <= steps / 2.0 else steps - i),
-        ("stress", 0.10, lambda i: -_js_round(i * amp / 2.0)),
+        ("up", 0.20, lambda i: _js_round(i * half_step / half_n)),
+        ("down", 0.20, lambda i: -_js_round(i * half_step / half_n)),
+        (
+            "whipsaw",
+            0.20,
+            lambda i: _js_round(i * half_step / half_n)
+            if i <= half_n
+            else _js_round((steps - i) * half_step / rem_n),
+        ),
+        ("stress", 0.10, lambda i: -_js_round(i * stress_end / steps)),
     ]
     out = []
     for j, (name, weight, fn) in enumerate(patterns):
@@ -1139,8 +1190,8 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
         missing_crossed = 0
         missing_ids: set[int] = set()
         for i in range(1, steps + 1):
-            prev_offset = 0 if i == 1 else (fn(i - 1) + (drift * (i - 1) if j == 0 else 0))
-            cur_offset = fn(i) + (drift * i if j == 0 else 0)
+            prev_offset = 0 if i == 1 else (fn(i - 1) + (drift_off(i - 1) if j in (0, 3) else 0))
+            cur_offset = fn(i) + (drift_off(i) if j in (0, 3) else 0)
             bid = mid + cur_offset
             previous = mid + prev_offset
             px = price(c, bid)
@@ -1327,6 +1378,7 @@ def evaluate(
             raise ValueError("SCENARIO_SAMPLE_EMPTY")
         p = s["market"]["ref"]["price"]
         base = nav(s, p)
+        hold_balances = balances(s)
         if not math.isfinite(base) or base <= 0:
             raise ValueError("SCENARIO_BASE_INVALID")
 
@@ -1377,18 +1429,21 @@ def evaluate(
             min_nav = base
             peak_nav = base
             max_dd = 0.0
+            max_alpha_shortfall = 0.0
             unobserved = 0
 
             def _observe() -> None:
-                nonlocal min_nav, peak_nav, max_dd, unobserved
+                nonlocal min_nav, peak_nav, max_dd, max_alpha_shortfall, unobserved
                 if not fresh(sim, c):
                     unobserved += 1
                     return
                 px = sim["market"]["ref"]["price"]
                 v = nav(sim, px)
+                static_nav = hold_balances["x"] * px + hold_balances["y"]
                 min_nav = min(min_nav, v)
                 peak_nav = max(peak_nav, v)
                 max_dd = max(max_dd, peak_nav - v)
+                max_alpha_shortfall = max(max_alpha_shortfall, static_nav - v)
 
             _observe()
             for e in sc["events"]:
@@ -1419,6 +1474,7 @@ def evaluate(
                     "incrementalAlpha": end["alpha"] - before["alpha"],
                     "pnl": end["nav"] - base,
                     "loss": max(0.0, base - min_nav),
+                    "alphaLoss": max(0.0, max_alpha_shortfall),
                     "terminalLoss": max(0.0, base - end["nav"]),
                     "ratio": end["ratio"],
                     "fee": end["fee"] - before["fee"],
@@ -1433,8 +1489,9 @@ def evaluate(
             a_item["weight"] = wi
         mean = lambda fn: sum(fn(a) * wi for a, wi in zip(out, norm_w))
         tail = cvar([a["loss"] for a in out], c["beta"], norm_w)
+        alpha_cvar = cvar([a["alphaLoss"] for a in out], c["beta"], norm_w)
         term_cvar = cvar([a["terminalLoss"] for a in out], c["beta"], norm_w)
-        utility = mean(lambda a: a["incrementalAlpha"]) - c["lambda"] * tail - c["kappaSol"] * mean(
+        utility = mean(lambda a: a["incrementalAlpha"]) - c["lambda"] * alpha_cvar - c["kappaSol"] * mean(
             lambda a: (a["ratio"] - c["targetRatio"]) ** 2
         )
         return {
@@ -1446,6 +1503,7 @@ def evaluate(
             "expectedFee": mean(lambda a: a["fee"]),
             "expectedOperationCost": mean(lambda a: a["cost"]),
             "cvar": tail,
+            "alphaCvar": alpha_cvar,
             "terminalCvar": term_cvar,
             "allocation": copy.deepcopy(start["bins"]),
             "scenarios": out,

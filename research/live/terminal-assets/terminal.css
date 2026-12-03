@@ -106,3 +106,83 @@ body{font-size:13px}.top{background:#101720ed;gap:24px;padding-inline:24px;heigh
 
 /* Detail pass: compact chart controls and contextual data readout. */
 .chart-tools{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap;min-width:0}.chart-window{display:flex;align-items:center;padding:2px;gap:2px;background:#0c121b;border:1px solid var(--line);border-radius:6px}.chart-window button{height:25px;min-height:25px;padding:0 9px;border:0;background:transparent;color:var(--muted);border-radius:4px;font-size:11px;line-height:1}.chart-window button[aria-pressed=true]{background:#283246;color:#e7edf6}.ohlc-strip{display:flex;gap:7px 13px;align-items:center;flex-wrap:wrap;padding:8px 14px 2px;background:#0c121b;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums;line-height:1.4}.ohlc-strip strong{font-size:11px;color:var(--fg);font-weight:550}.ohlc-strip #chartCandleTime{min-width:84px;color:var(--muted)}.ohlc-strip [data-sign=positive]{color:var(--mint)}.ohlc-strip [data-sign=negative]{color:#e87986}.professional-workspace .hero-chart .pricechart svg{cursor:crosshair}.professional-workspace .hero-chart .head small{font-size:10px}.operations #paperAutoStatus[data-state=error]{border-left:2px solid #e87986;padding-left:8px;background:#e8798609;overflow-wrap:anywhere}.operations .setup-details[open]{border-color:var(--line-strong)}.professional-workspace .operations #request{gap:7px}.professional-workspace .operations .setup-label{margin-top:4px}.operations .asset input::placeholder{color:#63758b;font-size:16px;font-weight:450}.paper-live .head>div:first-child small{white-space:normal}.market-capture{color:var(--subtle)}@media(max-width:1050px){.chart-tools{gap:5px}.chart-tools small{flex-basis:100%;text-align:right}.ohlc-strip{column-gap:9px}}@media(max-width:760px){.chart-tools{justify-content:flex-start}.chart-tools small{text-align:left;flex-basis:auto}.ohlc-strip{font-size:10px;padding:7px 10px 2px}.ohlc-strip strong{font-size:10px}}
+
+/* Flow V5 Hairline Pass — dark glass, 1px hairline divisions, live status dot, no number spinners. */
+:root{
+ --bg:#0b0e14;--panel:#0f131b;--raised:#141a24;--soft:#1a2230;
+ --line:rgba(255,255,255,.075);--line-strong:rgba(255,255,255,.14);
+ --fg:#eef2f6;--muted:#7c8a9e;--subtle:#5d6a7e;
+ --violet:#a78bfa;--bright:#c4b5fd;--mint:#4fd1a5;--warn:#eab676;--rose:#f07188;
+ --radius:10px;--control:36px;
+}
+body{background:var(--bg);color:var(--fg);font-family:"Inter",-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Noto Sans SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+input[type=number]{-moz-appearance:textfield}
+
+/* Translucent 52px topbar & dynamic status dot */
+.top{height:52px;padding:0 24px;background:rgba(11,14,20,.88);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--line)}
+.top .brand{font-size:16px;font-weight:650;letter-spacing:-.02em}
+.top .brand small{font-size:10.5px;letter-spacing:.04em;color:var(--muted);padding:2px 6px;border-radius:4px;background:rgba(255,255,255,.04);border:1px solid var(--line)}
+.top .logo i{width:5px;height:16px;border-radius:2px;background:var(--violet)}
+.top .logo i:last-child{height:11px;background:var(--mint)}
+.top .nav{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:7px;padding:2px}
+.top .nav button{height:29px;min-height:29px;padding:0 12px;border-radius:5px;color:var(--muted);font-size:12px}
+.top .nav button[aria-current=page]{background:var(--raised);border-color:transparent;color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.35)}
+.top .chip{border-radius:99px;background:rgba(255,255,255,.03);border:1px solid var(--line);color:#b0bac9;padding:0 10px}
+.top .chip:has(#serviceStatus[data-state=live]) .dot{background:var(--mint)}
+.top .chip:has(#serviceStatus[data-state=warn]) .dot{background:var(--warn)}
+.top .chip:has(#serviceStatus[data-state=error]) .dot{background:var(--rose)}
+.top .paper-mode{color:var(--bright);background:rgba(167,139,250,.11);border-color:rgba(167,139,250,.28)}
+.poolbar{background:var(--panel);border-bottom:1px solid var(--line);padding:10px 24px}
+.poolbar .coins .coin.meme{background:#2a2344;color:var(--bright);border-color:var(--panel)}
+.poolbar .coins .coin.sol{background:#16332e;color:var(--mint);border-color:var(--panel)}
+.poolbar #pool{background:var(--bg);border-color:var(--line-strong)}
+.poolbar .pool-load{background:var(--violet);color:#130f21;font-weight:650}
+.poolbar .pool-load:not(:disabled):hover{background:var(--bright)}
+.poolbar #refreshState{background:rgba(255,255,255,.04);border-color:var(--line-strong)}
+.poolbar #refreshState:not(:disabled):hover{background:rgba(255,255,255,.08)}
+
+/* Hairline-divided workspace panels */
+.professional-workspace{gap:16px;padding:16px 24px 36px;grid-template-columns:minmax(0,1fr) 352px}
+.market-strip,.chartpanel,.compare,.operations,.workspace-diagnostics,.summary-strip,.insights{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:none}
+.market-grid>div{padding:12px 16px;border-right:1px solid var(--line)}
+.market-grid strong{font-size:17px;letter-spacing:-.025em}
+.market-grid>div:first-child strong{font-size:21px;letter-spacing:-.03em}
+.market-capture{background:rgba(255,255,255,.015);color:var(--muted);padding:5px 16px}
+.professional-workspace .hero-chart .pricechart,.professional-workspace .liquidity-panel .actual-liquidity,.ohlc-strip{background:var(--bg)}
+.chart-period{background:rgba(255,255,255,.04);border-color:var(--line);color:var(--muted)}
+.chart-window{background:var(--bg);border-color:var(--line)}
+.chart-window button[aria-pressed=true]{background:var(--raised);color:var(--fg)}
+.legend .swatch{background:var(--mint)}
+.legend .swatch.ask{background:var(--violet)}
+.legend .swatch.active{background:var(--warn)}
+
+/* Paper KPI strip & decision block */
+.paper-live .paper-metrics{background:var(--line)}
+.professional-workspace .paper-live .paper-metrics>div{background:var(--panel);padding:13px 14px}
+.professional-workspace .paper-live .paper-metrics strong{font-size:19px;letter-spacing:-.025em}
+.decision-summary{background:var(--line)}
+.decision-summary>div{background:var(--bg);padding:12px 14px}
+.decision-summary>div:nth-child(2){border-left:2px solid var(--mint)}
+
+/* Right execution rail */
+.professional-workspace>.operations{padding:18px 18px 14px;top:66px;border-color:var(--line)}
+.operations .ophead h2{font-size:18px;letter-spacing:-.02em}
+.operations .eyebrow{color:var(--muted);letter-spacing:.08em}
+.operations .asset{background:var(--bg);border:1px solid var(--line-strong);border-radius:9px;padding:10px 14px;min-height:60px}
+.operations .asset:focus-within{border-color:rgba(167,139,250,.6);box-shadow:none}
+.operations .asset input{font-size:26px;font-weight:600;letter-spacing:-.03em;height:36px}
+.operations .setup-details,.operations .duration-field{background:transparent;border:0;border-top:1px solid var(--line);border-radius:0;padding:8px 0}
+.operations .setup-details>summary{padding:4px 0;min-height:28px;color:#b0bac9}
+.operations .setup-details>summary:hover{color:var(--fg)}
+.operations .setup-details>.grid2,.operations .paper-fields{padding:10px 0 4px}
+.operations input,.operations select{background:var(--bg);border-color:var(--line-strong);border-radius:6px}
+.operations .paper-actions{border-top:1px solid var(--line);padding:12px 0 6px;margin-top:8px}
+.operations .paper-actions .primary{background:var(--violet);color:#130f21;font-weight:650;border-radius:8px;height:40px}
+.operations .paper-actions .primary:not(:disabled):hover{background:var(--bright)}
+.operations .paper-actions button:not(.primary){background:rgba(255,255,255,.04);border-color:var(--line-strong);border-radius:8px;height:40px}
+.operations .paper-actions button:not(.primary):not(:disabled):hover{background:rgba(255,255,255,.08)}
+.operations #paperAutoStatus[data-state=error]{color:var(--rose);border-left-color:var(--rose);background:rgba(240,113,136,.07)}
+.table-wrap th{background:var(--raised);color:var(--muted);border-bottom:1px solid var(--line-strong)}
+.table-wrap td{border-bottom:1px solid var(--line)}
+.table-wrap tbody tr:hover{background:rgba(255,255,255,.025)}

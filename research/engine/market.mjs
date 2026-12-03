@@ -1,4 +1,4 @@
-// Time-normalized regime detection, hysteresis, proxy toxic-flow markout, and capped uncertainty.
+// Time-normalized regime detection, hysteresis, proxy toxic-flow markout, and corroborated reference confidence.
 import {EPS,sum} from './numeric.mjs';
 import {markoutSummary} from './accounting.mjs';
 const REF_STEP_SECONDS=60;
@@ -6,9 +6,28 @@ function reference(e,c){
   if(!Array.isArray(e.references))return {valid:false,reason:"MISSING_REFERENCES"};
   const rs=e.references.filter(r=>r.pool!==e.pool&&typeof r.pool==="string"&&typeof r.price==="number"&&r.price>0&&Number.isFinite(r.price)&&typeof r.depth==="number"&&Number.isFinite(r.depth)&&r.depth>=c.minDepthSol&&Number.isFinite(r.availableAt)&&r.availableAt<=e.t&&r.availableAt>=e.t-c.maxReferenceAge&&Number.isFinite(r.observedAt??r.availableAt)&&(r.observedAt??r.availableAt)<=r.availableAt&&(r.observedAt??r.availableAt)>=e.t-c.maxReferenceAge);
   const uniq=[...new Map(rs.slice().sort((a,b)=>a.availableAt-b.availableAt).map(r=>[r.pool,r])).values()];
-  if(e.paperTargetMode===true||!uniq.length){
+  if(e.paperTargetMode===true){
     const r=e.targetReference;
-    if(!r||r.pool!==e.pool||r.basis!=='TARGET_BIN_SNAPSHOT'||!Number.isFinite(r.price)||r.price<=0||!Number.isFinite(r.depth)||r.depth<(e.paperTargetMode===true?0:c.minDepthSol)||!Number.isFinite(r.observedAt)||!Number.isFinite(r.availableAt)||r.observedAt>r.availableAt||r.availableAt>e.t||r.observedAt<e.t-c.maxReferenceAge)return {valid:false,reason:"REFERENCE_UNAVAILABLE"};
+    if(!r||r.pool!==e.pool||r.basis!=='TARGET_BIN_SNAPSHOT'||!Number.isFinite(r.price)||r.price<=0||!Number.isFinite(r.depth)||r.depth<0||!Number.isFinite(r.observedAt)||!Number.isFinite(r.availableAt)||r.observedAt>r.availableAt||r.availableAt>e.t||r.observedAt<e.t-c.maxReferenceAge)return {valid:false,reason:"REFERENCE_UNAVAILABLE"};
+    if(uniq.length){
+      const ps=uniq.map(u=>u.price),indepDepth=sum(uniq.map(u=>u.depth));
+      if(Number.isFinite(indepDepth)&&indepDepth>0){
+        const indepPrice=sum(uniq.map(u=>u.price*(u.depth/indepDepth)));
+        if(Number.isFinite(indepPrice)&&indepPrice>0){
+          const internalSpread=(Math.max(...ps)-Math.min(...ps))/indepPrice;
+          const targetDiv=Math.abs(r.price-indepPrice)/indepPrice;
+          if(internalSpread<=c.maxReferenceDivergence&&targetDiv<=c.maxReferenceDivergence){
+            return {valid:true,price:r.price,referencePrice:indepPrice,depth:r.depth,referenceDepth:indepDepth,pools:[e.pool,...uniq.map(u=>u.pool)],basis:uniq.length>1?'TARGET_CORROBORATED_MULTI':'TARGET_CORROBORATED_SINGLE',confidence:uniq.length>1?'HIGHER':'MEDIUM',divergence:targetDiv,referenceDivergent:false,expiresAt:Math.min(r.observedAt+c.maxReferenceAge,...uniq.map(u=>(u.observedAt??u.availableAt)+c.maxReferenceAge))};
+          }
+          return {valid:true,price:r.price,referencePrice:indepPrice,depth:r.depth,pools:[e.pool],basis:'TARGET_POOL',confidence:'LOW',divergence:targetDiv,referenceDivergent:true,expiresAt:r.observedAt+c.maxReferenceAge};
+        }
+      }
+    }
+    return {valid:true,price:r.price,depth:r.depth,pools:[e.pool],basis:'TARGET_POOL',confidence:'LOW',divergence:null,referenceDivergent:false,expiresAt:r.observedAt+c.maxReferenceAge};
+  }
+  if(!uniq.length){
+    const r=e.targetReference;
+    if(!r||r.pool!==e.pool||r.basis!=='TARGET_BIN_SNAPSHOT'||!Number.isFinite(r.price)||r.price<=0||!Number.isFinite(r.depth)||r.depth<c.minDepthSol||!Number.isFinite(r.observedAt)||!Number.isFinite(r.availableAt)||r.observedAt>r.availableAt||r.availableAt>e.t||r.observedAt<e.t-c.maxReferenceAge)return {valid:false,reason:"REFERENCE_UNAVAILABLE"};
     return {valid:true,price:r.price,depth:r.depth,pools:[e.pool],basis:'TARGET_POOL',confidence:'LOW',divergence:null,expiresAt:r.observedAt+c.maxReferenceAge};
   }
   const ps=uniq.map(r=>r.price),depth=sum(uniq.map(r=>r.depth));
@@ -82,13 +101,14 @@ function classify(s,c){
   if(paper&&ps.length<c.regimeMinObservations)flags.push("REGIME_WARMUP_PROVISIONAL");
   return {regime,flags,features:{trend,volatility,rawVolatility,efficiency,buyImbalance:m.buyImbalance,holderOutflow:m.holderOutflow,markout:mature,spanSeconds:totalSpanSec},calibration:"UNCALIBRATED_RULES"};
 }
-// Additive capped uncertainty multiplier (max 2.0x) instead of stacked multiplicative 3.0x penalty.
+// Additive capped uncertainty multiplier (max 2.0x) with independent reference corroboration and divergence penalty.
 function referenceUncertainty(s,c){
-  const confidence=s.market?.ref?.confidence;
+  const ref=s.market?.ref,confidence=ref?.confidence,divergent=ref?.referenceDivergent===true;
   const m=s.market,missing=m?.paperTargetMode===true&&(!Number.isFinite(m.holderShare)||!Number.isFinite(m.holderOutflow)||!Number.isFinite(m.flowSol)||m.tokenSafe==null||(s.history?.length??0)<c.regimeMinObservations);
   const confMult=confidence==='LOW'?1.5:confidence==='MEDIUM'?1.25:1.0;
   const missAdd=missing?0.35:0.0;
-  return c.uncertaintySol*Math.min(2.0,confMult+missAdd);
+  const divAdd=divergent?0.5:0.0;
+  return c.uncertaintySol*Math.min(2.0,confMult+missAdd+divAdd);
 }
 // Shared admission rule for all research and paper decision adapters.
 function marketAdmission(g){

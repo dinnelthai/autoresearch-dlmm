@@ -29,3 +29,18 @@ test('single and multi reference preference, divergence and confidence margins',
  assert.equal(E.referenceUncertainty({market:{ref:{confidence:'LOW'}}},cfg),cfg.uncertaintySol*1.5);
  assert.equal(E.referenceUncertainty({market:{ref:{confidence:'LOW'},paperTargetMode:true}},cfg),cfg.uncertaintySol*1.85);
 });
+
+test('paperTargetMode corroborates matching independent references and caps divergent reference uncertainty',()=>{
+ const targetReference=targetPoolReference(m,now);
+ const a={pool:'a',price:1.005,depth:10,availableAt:100,observedAt:99};
+ const b={pool:'b',price:0.998,depth:10,availableAt:100,observedAt:99};
+ const baseEvt={pool:m.pool,t:100,paperTargetMode:true,targetReference,tokenSafe:true,holderShare:0.2,holderOutflow:0.01,flowSol:20};
+ const single=E.reference({...baseEvt,references:[a]},cfg);
+ assert.equal(single.valid,true);assert.equal(single.basis,'TARGET_CORROBORATED_SINGLE');assert.equal(single.confidence,'MEDIUM');assert.equal(single.referenceDivergent,false);
+ const multi=E.reference({...baseEvt,references:[a,b]},cfg);
+ assert.equal(multi.valid,true);assert.equal(multi.basis,'TARGET_CORROBORATED_MULTI');assert.equal(multi.confidence,'HIGHER');assert.equal(multi.pools.length,3);
+ assert.equal(E.referenceUncertainty({market:{...baseEvt,ref:multi},history:[1,2,3]},cfg),cfg.uncertaintySol);
+ const div=E.reference({...baseEvt,references:[{...a,price:1.25}]},cfg);
+ assert.equal(div.valid,true);assert.equal(div.basis,'TARGET_POOL');assert.equal(div.confidence,'LOW');assert.equal(div.referenceDivergent,true);
+ assert.equal(E.referenceUncertainty({market:{...baseEvt,ref:div},history:[1,2,3]},cfg),cfg.uncertaintySol*2);
+});

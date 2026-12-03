@@ -6,6 +6,7 @@ import {assert,hash,finite} from './research-contract.mjs';
 import {boundedSwapObservation} from './research-input-status.mjs';
 import {featureProjection} from './market-features.mjs';
 import {quoteMath} from './reference-math.mjs';
+import {observedStream} from './state-core.mjs';
 export async function reviewedObservations({m,req,review,evidence,now=Date.now()}){
  assert(req.pool===m.pool&&review.pool===m.pool&&review.marketSlot===m.slot&&review.marketRawHash===m.rawHash&&review.mintX===m.mintX&&review.mintY===m.mintY,'review/request identity mismatch');
   const asOf=review.asOf,maxAge=review.maxAgeSeconds;
@@ -86,6 +87,35 @@ export function targetPoolReference(m,now,maxAgeMs=120000){
  const activeBinRatio=actTot>0&&Number.isFinite(actY/actTot)?actY/actTot:null;
  return {pool:m.pool,price,depth:Number(depth)/1e9,activeBinRatio,basis:'TARGET_BIN_SNAPSHOT',depthBasis:'OBSERVED_CONTIGUOUS_SOL_WITHIN_200_BPS_GROSS',observedAt:Math.floor(m.receivedAt/1000),availableAt:Math.floor(m.receivedAt/1000)};
 }
+// Causal 30s rolling swap markout proxy for TOXIC_BID / TOXIC_ASK detection in live Paper mode.
+export function causalSwapProxyMarkout(history,m,currentPrice,now,maxAgeMs=120000,{markoutSeconds=30,rollingSeconds=240}={}){
+ let stream=observedStream(history);
+ if(stream?.evidence?.repairCapture===true)stream=stream.evidence.recentHead??null;
+ const d=stream?.evidence?.decoded,headOnly=stream?.status==='PARTIAL'&&['OVERLAP_MISSING','BACKFILL_PENDING','UNRESOLVED_GAP'].includes(stream.evidence?.historyStatus)&&stream.evidence?.repairCapture!==true;
+ if((stream?.status!=='CAPTURED_UNVERIFIED'&&!headOnly)||!Number.isSafeInteger(stream?.receivedAt)||stream.receivedAt>now||now-stream.receivedAt>maxAgeMs||d?.pool!==m.pool||d.position!=null||d.status!=='EVENTS_DECODED_UNVERIFIED'||!Array.isArray(d.gaps)||d.gaps.length||!Array.isArray(d.events)||!d.events.length||d.events.length>20000||!Array.isArray(d.transactions)||d.transactions.length>20000||!Number.isSafeInteger(m.slot)||!finite(currentPrice,Number.MIN_VALUE))return null;
+ if(d.transactions.some(t=>typeof t?.signature!=='string'||!Number.isSafeInteger(t.slot)||t.slot<0))return null;
+ const txs=new Map(d.transactions.map(t=>[t.signature,t]));if(txs.size!==d.transactions.length)return null;
+ const positiveAmt=v=>typeof v==='string'&&/^[1-9]\d{0,19}$/.test(v)&&BigInt(v)<(1n<<64n);
+ const ids=new Set(),bidMarks=[],askMarks=[],tNow=Math.floor(now/1000),maxMarkAge=Math.ceil(maxAgeMs/1000),scaleX=10**m.decimalsX;
+ for(const e of d.events){
+  const tx=txs.get(e.signature);
+  if(e.pool!==m.pool||typeof e.id!=='string'||ids.has(e.id)||!tx||tx.success!==true||tx.slot!==e.slot||tx.blockTime!==e.blockTime||!Number.isSafeInteger(e.blockTime)||e.blockTime<=0||e.blockTime>tNow||typeof e.amountInRaw!=='string'||!/^\d{1,20}$/.test(e.amountInRaw)||typeof e.amountOutRaw!=='string'||!/^\d{1,20}$/.test(e.amountOutRaw))return null;
+  ids.add(e.id);
+  if(!((e.direction==='Y_TO_X'&&e.swapForY===false)||(e.direction==='X_TO_Y'&&e.swapForY===true)))return null;
+  if(!positiveAmt(e.amountInRaw)||!positiveAmt(e.amountOutRaw)||e.slot>=m.slot)continue;
+  const due=e.blockTime+markoutSeconds;
+  if(due>tNow||tNow-due>maxMarkAge||e.blockTime<tNow-rollingSeconds)continue;
+  if(e.direction==='X_TO_Y'){
+   const xAmt=Number(e.amountInRaw)/scaleX,yAmt=Number(e.amountOutRaw)/1e9;
+   if(xAmt>0&&yAmt>0&&Number.isFinite(yAmt/xAmt))bidMarks.push((currentPrice-yAmt/xAmt)/(yAmt/xAmt)*10000);
+  }else{
+   const yAmt=Number(e.amountInRaw)/1e9,xAmt=Number(e.amountOutRaw)/scaleX;
+   if(xAmt>0&&yAmt>0&&Number.isFinite(yAmt/xAmt))askMarks.push((yAmt/xAmt-currentPrice)/(yAmt/xAmt)*10000);
+  }
+ }
+ if(!bidMarks.length&&!askMarks.length)return null;
+ return {bid:{count:bidMarks.length,bps:bidMarks.length?bidMarks.reduce((a,b)=>a+b,0)/bidMarks.length:null},ask:{count:askMarks.length,bps:askMarks.length?askMarks.reduce((a,b)=>a+b,0)/askMarks.length:null}};
+}
 export function collectedPaperObservation({m,reference,external,holder,history,now=Date.now(),maxAgeMs=120000}){
  const h=featureProjection(holder,m,now,maxAgeMs),flow=boundedSwapObservation(history,m.pool,now,maxAgeMs,{recentOnly:true});
  // Optional enrichment: missing evidence remains null, never a fabricated zero.
@@ -104,15 +134,17 @@ export function collectedPaperObservation({m,reference,external,holder,history,n
  referenceEvidence={source:'EXTERNAL_QUOTE_FALLBACK',sha256:external.evidenceHash};}catch{refs=[];}}
  if(!referenceEvidence)referenceEvidence={source:'TARGET_BIN_SNAPSHOT',capture:m.capture,sha256:m.rawHash};
  const buy=BigInt(flow?.buyLamports??'0'),sell=BigInt(flow?.sellLamports??'0'),gross=buy+sell;
- const t=Math.floor(now/1000);
- return {basis:PAPER_OBSERVATION_BASIS,slot:m.slot,marketRawHash:m.rawHash,receivedAt:now,evidence:{reference:referenceEvidence,holder:h?.evidenceHash??null,history:flow?.capture??null,flowSample:flow?{...flow,coverageVerified:false}:null},event:{type:'MARKET',id:'collected:'+m.rawHash,t,pool:m.pool,references:refs,targetReference,paperTargetMode:true,tokenSafe:Array.isArray(h?.safety?.flags)?h.safety.flags.length===0&&h.safety.mintAuthorityRevoked===true&&h.safety.freezeAuthorityRevoked===true:null,holderShare:h?.distribution?.supplyConserved?h.distribution.topShare:null,holderOutflow:h?.cohort?.netDecreaseShare??null,buyImbalance:gross>0n?Number((buy-sell)*1000000n/gross)/1000000:null,flowSol:gross>0n?Number(gross)/1e9:null,flowWindowSeconds:gross>0n?Math.ceil(maxAgeMs/1000):null,exitDepth:targetReference.depth,activeBinRatio:targetReference.activeBinRatio??null}};
+ const t=Math.floor(now/1000),maxWinSec=Math.ceil(maxAgeMs/1000);
+ const boundedSpanSec=flow&&flow.eventCount===flow.sourceEventCount&&flow.sourceEventCount>=2&&flow.historyCoverage!=='COMPLETE_OBSERVED_WINDOW'?Math.max(15,Math.min(maxWinSec,Math.max(t,flow.lastEventTime)-flow.firstEventTime+1)):maxWinSec;
+ const proxyMarkout=causalSwapProxyMarkout(history,m,targetReference.price,now,maxAgeMs);
+ return {basis:PAPER_OBSERVATION_BASIS,slot:m.slot,marketRawHash:m.rawHash,receivedAt:now,evidence:{reference:referenceEvidence,holder:h?.evidenceHash??null,history:flow?.capture??null,flowSample:flow?{...flow,coverageVerified:false}:null},event:{type:'MARKET',id:'collected:'+m.rawHash,t,pool:m.pool,references:refs,targetReference,paperTargetMode:true,tokenSafe:Array.isArray(h?.safety?.flags)?h.safety.flags.length===0&&h.safety.mintAuthorityRevoked===true&&h.safety.freezeAuthorityRevoked===true:null,holderShare:h?.distribution?.supplyConserved?h.distribution.topShare:null,holderOutflow:h?.cohort?.netDecreaseShare??null,buyImbalance:gross>0n?Number((buy-sell)*1000000n/gross)/1000000:null,flowSol:gross>0n?Number(gross)/1e9:null,flowWindowSeconds:gross>0n?boundedSpanSec:null,proxyMarkout,exitDepth:targetReference.depth,activeBinRatio:targetReference.activeBinRatio??null}};
 }
 // Build a current pool observation every accounting tick, independently of enrichment RPC.
 export function paperTickObservation(m,asOfMs,enrichment,maxAgeMs=120000){
  const current=collectedPaperObservation({m,now:asOfMs,maxAgeMs});
  if(enrichment?.basis!==PAPER_OBSERVATION_BASIS||enrichment.event?.pool!==m.pool||enrichment.receivedAt>asOfMs||asOfMs-enrichment.receivedAt>maxAgeMs||enrichment.slot>m.slot)return current;
  const e=enrichment.event;
- for(const k of ['tokenSafe','holderShare','holderOutflow','buyImbalance','flowSol','flowWindowSeconds'])current.event[k]=e[k]??null;
+ for(const k of ['tokenSafe','holderShare','holderOutflow','buyImbalance','flowSol','flowWindowSeconds','proxyMarkout'])current.event[k]=e[k]??null;
  current.event.references=e.references??[];
  current.evidence.enrichment={slot:enrichment.slot,receivedAt:enrichment.receivedAt,...enrichment.evidence};
  return current;

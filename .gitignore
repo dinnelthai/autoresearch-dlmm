@@ -7,6 +7,9 @@ data/
 # Experiment logs
 experiments/
 
+# Local handoff patches
+patch/*.patch
+
 # Python
 __pycache__/
 *.pyc

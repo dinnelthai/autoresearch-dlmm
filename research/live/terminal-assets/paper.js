@@ -33,7 +33,7 @@ function renderAutoPaper(r){
  put('workspaceReason',d?.reason?reasonText(d.reason):r?.reason?reasonText(r.reason):x?.adaptiveReason?reasonText(x.adaptiveReason):'—');
  put('workspaceCandidates',d?((reportRegimes[d.regime]??d.regime??'市场未知')+' · '+(d.feasibleCount??'—')+'/'+(d.candidateCount??'—')+' 可行'):'—');
  put('workspaceDecisionTime',Number.isFinite(d?.observedAt)?new Date(d.observedAt).toLocaleTimeString()+(r.checkpointFresh?'':' · 历史观察'):'—');
- for(const [id,val] of [['paperLiveNav',v?.navYRaw],['paperLivePnl',v?.pnlYRaw],['paperLiveAlpha',v?.excessVsHoldYRaw],['paperLiveFee',v?.totalFeeYRaw]]){put(id,paperSignedSol(val));const el=$(id);delete el.dataset.sign;if((id==='paperLivePnl'||id==='paperLiveAlpha')&&typeof val==='string'&&/^-?\d{1,80}$/.test(val)){const n=BigInt(val);el.dataset.sign=n>0n?'positive':n<0n?'negative':'neutral'}}
+ for(const [id,val] of [['paperLiveNav',v?.navYRaw],['paperLivePnl',v?.pnlYRaw],['paperLiveAlpha',v?.excessVsHoldYRaw],['paperLiveFee',v?.totalFeeMarkYRaw??v?.totalFeeYRaw]]){put(id,paperSignedSol(val));const el=$(id);delete el.dataset.sign;if((id==='paperLivePnl'||id==='paperLiveAlpha')&&typeof val==='string'&&/^-?\d{1,80}$/.test(val)){const n=BigInt(val);el.dataset.sign=n>0n?'positive':n<0n?'negative':'neutral'}}
  put('paperLiveDrawdown',Number.isFinite(v?.maxDrawdownBps)?fmt(v.maxDrawdownBps/100)+'%':'—');
  put('paperLiveEntries',x?String(x.entries??'—')+' / '+String(x.rebalances??'—'):'—');
  if(!r){put('paperAutoStatus','等待当前 Pool 的实验状态');$('paperAutoStatus').dataset.state='normal';return}

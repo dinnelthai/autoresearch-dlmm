@@ -219,7 +219,7 @@ try{
  if(!values.once){
   const port=Number(values.port);assert(Number.isInteger(port)&&port>=1024&&port<=65535,'invalid port');
   server=createServer((req,res)=>{
-   if(!['127.0.0.1:'+port,'localhost:'+port].includes(req.headers.host)||req.headers.origin){res.writeHead(403);res.end('{}');return;}
+   if(req.headers.host!=='127.0.0.1:'+port||req.headers.origin){res.writeHead(403);res.end('{}');return;}
    res.setHeader('Cache-Control','no-store');res.setHeader('Content-Type','application/json');res.setHeader('X-Content-Type-Options','nosniff');
    if(req.method!=='GET'||!['/health','/api/state'].includes(req.url)){res.writeHead(404);res.end('{}');return;}
    const p=publicState();res.end(JSON.stringify(req.url==='/health'?{pool,sequence:p.sequence,decisionReady:false,streamHealth:p.streamHealth}:p));

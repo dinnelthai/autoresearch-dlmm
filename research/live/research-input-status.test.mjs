@@ -60,3 +60,29 @@ test('Paper takes only validated recent head swaps, not old events or historical
  assert.equal(boundedSwapObservation({...backfill,evidence:{...backfill.evidence,recentHead:null}},pool,now,10000,{recentOnly:true}),null);
  assert.equal(boundedSwapObservation({...head,evidence:{...head.evidence,decoded:{...head.evidence.decoded,gaps:[{reason:'MISSING'}]}}},pool,now,10000,{recentOnly:true}),null);
 });
+
+test('collectedPaperObservation computes causal 30s proxyMarkout, propagates via paperTickObservation, and avoids bounded flowWindow dilution',async()=>{
+ const {collectedPaperObservation,paperTickObservation}=await import('./review-observations.mjs');
+ const {Engine:E}=await import('../engine.mjs');
+ const mSlot={...market,slot:20,binStep:100};
+ const txList=[1,2,3,4].map(i=>({signature:'s'+i,success:true,slot:i<4?10+i:20,blockTime:i<4?t-45+i:t-1}));
+ const evList=[
+  // Three matured X_TO_Y swaps (slot < 20, age >= 30s) executed at 0.0000012 while current price is ~0.000001 -> ~-1667 bps toxic bid markout
+  ...[1,2,3].map(i=>({pool,id:'s'+i+':0',signature:'s'+i,slot:10+i,blockTime:t-45+i,swapForY:true,direction:'X_TO_Y',amountInRaw:'1000000000',amountOutRaw:'1200000'})),
+  // Same-slot unmatured swap (slot === 20) must be strictly excluded from causal markout
+  {pool,id:'s4:0',signature:'s4',slot:20,blockTime:t-1,swapForY:true,direction:'X_TO_Y',amountInRaw:'1000000000',amountOutRaw:'500000'}
+ ];
+ const histStream={status:'CAPTURED_UNVERIFIED',receivedAt:now-500,evidence:{decoded:{pool,position:null,status:'EVENTS_DECODED_UNVERIFIED',gaps:[],transactions:txList,events:evList}}};
+ const obs=collectedPaperObservation({m:mSlot,history:histStream,now,maxAgeMs:120000});
+ assert.equal(obs.event.proxyMarkout.bid.count,3);
+ assert.ok(obs.event.proxyMarkout.bid.bps<-1500);
+ // Bounded 4-event sample spans 45s (< 120s maxAge), so flowWindowSeconds reflects actual bounded span (45s), not 120s
+ assert.equal(obs.event.flowWindowSeconds,45);
+ const tick=paperTickObservation({...mSlot,slot:21},now+1000,obs,120000);
+ assert.deepEqual(tick.event.proxyMarkout,obs.event.proxyMarkout);
+ assert.equal(tick.event.flowWindowSeconds,45);
+ const cfg=E.config({binStepBps:100,anchorPrice:10**(mSlot.decimalsX-mSlot.decimalsY)});
+ const st=E.newState({entry:'holding',meme:1000,sol:5,initialPrice:tick.event.targetReference.price,pool},cfg);
+ E.event(st,cfg,tick.event);
+ assert.ok(E.classify(st,cfg).flags.includes('TOXIC_BID'));
+});

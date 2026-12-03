@@ -10,6 +10,8 @@ on:
       - 'research/test.mjs'
       - 'research/integer.mjs'
       - 'research/live/**'
+      - 'a100_research/**'
+      - 'tests/**'
       - '*.py'
   workflow_dispatch:
 permissions:
@@ -29,15 +31,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r a100_research/requirements.txt
       - name: Record runtime and revision
         run: |
           node --version
+          python --version
           git rev-parse HEAD
           git status --porcelain
-      - name: Legacy Python metric and syntax smoke check
+      - name: Python & A100 parity and pipeline tests
         run: |
-          python3 -m py_compile config.py prepare.py simulator.py strategy.py backtest.py loop.py memory.py
-          python3 -c 'import config; assert config.primary_metric_name({}) == "net_pnl_pct"; assert config.primary_metric_value({"net_pnl_pct": -2}) == -2; assert config.primary_metric_value({"primary_metric_value": 3, "net_pnl_pct": -2}) == 3'
+          python -m py_compile config.py prepare.py simulator.py strategy.py backtest.py loop.py memory.py
+          python -c 'import config; assert config.primary_metric_name({}) == "net_pnl_pct"; assert config.primary_metric_value({"net_pnl_pct": -2}) == -2; assert config.primary_metric_value({"primary_metric_value": 3, "net_pnl_pct": -2}) == 3'
+          python -m unittest discover -s tests -p "test_*.py" -v
+          python -m unittest discover -s a100_research/tests -p "test_*.py" -v
       - name: Native engine and paper lifecycle tests
         shell: bash
         run: |
@@ -90,6 +102,7 @@ jobs:
             research/live/paper-pool-manager.test.mjs \
             research/live/terminal-ui.test.mjs \
             research/live/research-input-status.test.mjs \
+            research/live/paper-reference-fallback.test.mjs \
             research/live/market-api.test.mjs \
             research/live/reference-math.test.mjs \
             research/live/state-core.test.mjs \

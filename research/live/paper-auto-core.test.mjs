@@ -22,3 +22,12 @@ test('completed ranking uses net alpha and drawdown, and excludes untested adapt
 test('malformed or zero original capital cannot produce a completed ranking',()=>{const pt={slot:10,navYRaw:'100',excessVsHoldYRaw:'0'},s={...state,feeBasis:'MIDPOINT_SUPPLY_INTERVAL_FEE_PROXY_V2',gapCount:0,window:{status:'ENDPOINT_OBSERVED'},rows:[{mode:'NO_LP',status:'HOLD_ONLY',initialNavYRaw:'0',points:[pt,pt]}]};assert.equal(completedPaperEvaluation(s),null);s.rows[0].initialNavYRaw='invalid';assert.equal(completedPaperEvaluation(s),null)});
 
  test('workspace projection uses only committed decision and actual mapped range',()=>{const s={...state,rows:[{mode:'adaptive',status:'OPEN_PROXY',mapping:{rows:[{binId:-3},{binId:-1}]},points:[{feeXRaw:'0',feeYRaw:'0'}]}],observationLog:{market:{regime:'HEALTHY_RANGE'},decision:{slot:10,observedAt:1000,selected:{action:'OPEN',family:'hybrid'},candidateCount:55,groups:[{feasible:2}],reason:'RESEARCH_SCENARIO_IMPROVEMENT'}}};const r=paperPublic(s,{status:'UPDATED_UNVERIFIED',running:true},{now:2000,maxAgeMs:60000});assert.deepEqual(r.positionRange,{lower:-3,upper:-1,binCount:2});assert.equal(r.currentDecision.action,'OPEN');assert.equal(r.currentDecision.feasibleCount,2);assert.equal(r.currentDecision.regime,'HEALTHY_RANGE');assert.equal(paperPublic(state,{status:'BLOCKED',running:true},{now:2000,maxAgeMs:60000}).currentDecision,null)});
+
+test('paperPublic computes totalFeeMarkYRaw combining Y fees and marked X fees',()=>{
+ const q=1n<<64n;
+ const s={...state,rows:[{mode:'adaptive',status:'OPEN_PROXY',claimedFeeXRaw:'100',claimedFeeYRaw:'20',points:[{feeXRaw:'50',feeYRaw:'30',priceQ64Raw:String(2n*q),drawdownBps:0}]}]};
+ const latest=paperPublic(s,{status:'UPDATED_UNVERIFIED',running:true},{now:2000,maxAgeMs:60000}).rows[0].latest;
+ assert.equal(latest.totalFeeXRaw,'150');
+ assert.equal(latest.totalFeeYRaw,'50');
+ assert.equal(latest.totalFeeMarkYRaw,'350');
+});

@@ -57,6 +57,7 @@ Existing optimizer and `paper-next` commands are retained for future research bu
 | `research/engine/`, `research/engine.mjs` | Canonical strategy, risk, normalized-event simulation and optimizer |
 | `research/integer.mjs` | Exact integer reconciliation |
 | `research/live/` | Raw captures, market/feature normalization, observed-share Paper, local terminal |
+| `a100_research/` | Exact Python parity port, real-snapshot warehouse, Colab A100 GPU screening and OOS verification |
 | `docs/` | Current runbooks, mathematical specifications and acceptance evidence |
 | Root Python scripts | Separate historical candle exploration and LP benchmark collection |
 

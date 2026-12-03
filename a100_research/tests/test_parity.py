@@ -338,5 +338,132 @@ console.log(JSON.stringify({
         self.assertAlmostEqual(sum(b["y"] for b in bins), 10.0, places=9)
 
 
+    def test_active_open_alpha_cvar_and_corroborated_reference_parity(self) -> None:
+        from a100_research.engine import reference_uncertainty
+
+        js_out = _run_node(
+            """
+import {Engine as E} from './research/engine.mjs';
+const c = E.config({binStepBps: 100, anchorPrice: 0.0001, feeBps: 100, forecastHorizonSeconds: 1800, executionDelaySeconds: 0});
+const req = {entry: 'holding', pool: 'DEMO_POOL', meme: 50000, sol: 5, initialPrice: 0.0001, goal: 'balanced', allowDispose: false};
+const s = E.newState(req, c);
+const prices = [0.0001, 0.000101, 0.000099, 0.000101, 0.0001];
+for (let i = 0; i < prices.length; i++) {
+  const t = i * 60;
+  const p = prices[i];
+  E.event(s, c, {
+    type: 'MARKET',
+    id: 'm' + i,
+    t,
+    pool: 'DEMO_POOL',
+    references: [
+      {pool: 'REF_A', price: p * 1.002, depth: 40, observedAt: t, availableAt: t},
+      {pool: 'REF_B', price: p * 0.999, depth: 40, observedAt: t, availableAt: t}
+    ],
+    paperTargetMode: true,
+    targetReference: {pool: 'DEMO_POOL', price: p, depth: 30, basis: 'TARGET_BIN_SNAPSHOT', observedAt: t, availableAt: t},
+    exitDepth: 30,
+    tokenSafe: true,
+    holderShare: 0.25,
+    holderOutflow: 0.01,
+    buyImbalance: 0.05,
+    flowSol: 150,
+    flowWindowSeconds: 240
+  });
+}
+const bins = [];
+for (let b = -20; b <= 20; b++) bins.push({id: b, externalLiquiditySol: 80});
+E.event(s, c, {type: 'POOL_STATE', id: 'ps', t: 240, bins});
+const unc = E.referenceUncertainty(s, c);
+const dec = E.decide(s, c, 'adaptive');
+console.log(JSON.stringify({
+  refBasis: s.market.ref.basis,
+  refConfidence: s.market.ref.confidence,
+  unc,
+  actionType: dec.action.type,
+  label: dec.action.label,
+  utility: dec.selected.utility,
+  alphaCvar: dec.selected.alphaCvar,
+  cvar: dec.selected.cvar,
+  baseAlphaCvar: dec.candidates[0].alphaCvar
+}));
+"""
+        )
+
+        c = config({"binStepBps": 100, "anchorPrice": 0.0001, "feeBps": 100, "forecastHorizonSeconds": 1800, "executionDelaySeconds": 0})
+        req = {"entry": "holding", "pool": "DEMO_POOL", "meme": 50000.0, "sol": 5.0, "initialPrice": 0.0001, "goal": "balanced", "allowDispose": False}
+        s = new_state(req, c)
+        for i, p in enumerate([0.0001, 0.000101, 0.000099, 0.000101, 0.0001]):
+            t = i * 60
+            mkt = {
+                "type": "MARKET",
+                "id": f"m{i}",
+                "t": t,
+                "pool": "DEMO_POOL",
+                "references": [
+                    {"pool": "REF_A", "price": p * 1.002, "depth": 40.0, "observedAt": t, "availableAt": t},
+                    {"pool": "REF_B", "price": p * 0.999, "depth": 40.0, "observedAt": t, "availableAt": t},
+                ],
+                "paperTargetMode": True,
+                "targetReference": {"pool": "DEMO_POOL", "price": p, "depth": 30.0, "basis": "TARGET_BIN_SNAPSHOT", "observedAt": t, "availableAt": t},
+                "exitDepth": 30.0,
+                "tokenSafe": True,
+                "holderShare": 0.25,
+                "holderOutflow": 0.01,
+                "buyImbalance": 0.05,
+                "flowSol": 150.0,
+                "flowWindowSeconds": 240,
+            }
+            ref = reference(mkt, c)
+            s["market"] = {**mkt, "ref": ref}
+            s["history"].append(s["market"])
+            s["lastTime"] = t
+        s["poolBins"] = {b: 80.0 for b in range(-20, 21)}
+        unc = reference_uncertainty(s, c)
+        dec = decide(s, c, "adaptive")
+
+        self.assertEqual(s["market"]["ref"]["basis"], "TARGET_CORROBORATED_MULTI")
+        self.assertEqual(s["market"]["ref"]["basis"], js_out["refBasis"])
+        self.assertEqual(s["market"]["ref"]["confidence"], js_out["refConfidence"])
+        self.assertAlmostEqual(unc, js_out["unc"], places=12)
+        self.assertEqual(dec["action"]["type"], "OPEN")
+        self.assertEqual(dec["action"]["type"], js_out["actionType"])
+        self.assertEqual(dec["action"]["label"], js_out["label"])
+        self.assertEqual(dec["candidates"][0]["alphaCvar"], 0.0)
+        self.assertAlmostEqual(dec["selected"]["utility"], js_out["utility"], places=9)
+        self.assertAlmostEqual(dec["selected"]["alphaCvar"], js_out["alphaCvar"], places=9)
+        self.assertAlmostEqual(dec["selected"]["cvar"], js_out["cvar"], places=9)
+
+    def test_gpu_sweep_validation_gate_blocks_overfit_train_challenger(self) -> None:
+        from unittest.mock import patch
+        from a100_research import gpu_sweep
+
+        fake_screen = [
+            {"configId": 0, "isIncumbent": True, "overrides": {}, "screenTrainAlphaPct": 0.0, "screenTrainMaxDrawdownPct": 0.0, "screenTrainFeesY": 0.0, "screenTrainRebalances": 0, "screenTrainActiveLpPct": 0.0, "screenScore": 0.0},
+            {"configId": 1, "isIncumbent": False, "overrides": {"lambda": 0.1}, "screenTrainAlphaPct": 1.0, "screenTrainMaxDrawdownPct": 0.1, "screenTrainFeesY": 0.1, "screenTrainRebalances": 1, "screenTrainActiveLpPct": 50.0, "screenScore": 0.95},
+        ]
+
+        def fake_replay(segs, ov, mode, initial_quote_y=10.0, entry="holding", record_steps=False):
+            if mode != "adaptive":
+                return {"mode": mode, "segmentCount": 1, "netAlphaPct": 0.0, "score": 0.0, "riskBreaches": 0, "replays": []}
+            is_ch = bool(ov)
+            tag = segs[0] if segs else "none"
+            if tag == "train":
+                return {"mode": mode, "segmentCount": 1, "netAlphaPct": 0.5 if is_ch else 0.0, "score": 0.5 if is_ch else 0.0, "riskBreaches": 0, "replays": []}
+            if tag == "val":
+                # Challenger overfits train and underperforms incumbent on validation!
+                return {"mode": mode, "segmentCount": 1, "netAlphaPct": -0.2 if is_ch else 0.1, "score": -0.2 if is_ch else 0.1, "riskBreaches": 0, "replays": []}
+            if is_ch:
+                raise AssertionError("Frozen Test must NOT be evaluated on a challenger rejected by Validation!")
+            return {"mode": mode, "segmentCount": 1, "netAlphaPct": 0.05, "score": 0.05, "riskBreaches": 0, "replays": []}
+
+        with patch.object(gpu_sweep, "generate_parameter_grid", return_value=[{}, {"lambda": 0.1}]), patch.object(
+            gpu_sweep, "screen_configs_gpu", return_value=fake_screen
+        ), patch.object(gpu_sweep, "replay_split_exact", side_effect=fake_replay):
+            out = gpu_sweep.run_gpu_sweep(["train"], ["val"], ["test"], device_request="cpu", max_configs=2, top_k=1)
+            self.assertIsNone(out["challenger"])
+            self.assertIsNone(out["verifiedRows"][1]["test"])
+
+
 if __name__ == "__main__":
     unittest.main()

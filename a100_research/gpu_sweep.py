@@ -125,16 +125,26 @@ def generate_parameter_grid(max_configs: int = 256, seed: int = 42) -> list[dict
     return configs
 
 
-def _build_candidate_templates() -> list[tuple[str, int, float, float, float, float]]:
-    """(name, width, bid_frac, ask_frac, alpha_bid, alpha_ask) for active=0 mappable templates."""
-    templates = []
+def _build_candidate_templates() -> list[tuple[str, str, int, float, float, float, float, float, float]]:
+    """(name, base_shape, width, bid_frac, ask_frac, alpha_bid, alpha_ask, skew_bid, skew_ask) for active=0 templates."""
+    templates: list[tuple[str, str, int, float, float, float, float, float, float]] = []
     for shape in ("bid_ask", "hybrid", "asymmetric", "spot_noactive", "curve_noactive"):
         for width in (2, 4, 8):
-            for size in (0.5, 1.0):
+            for size in (0.5, 0.9):
                 is_asym = shape == "asymmetric"
-                ab = 0.75 if is_asym else (1.0 if shape == "spot_noactive" else 0.5)
-                aa = 0.25 if is_asym else (1.0 if shape == "spot_noactive" else 0.5)
-                templates.append((f"{shape}_w{width}_s{size}", width, size, 0.7 * size, ab, aa))
+                base_shape = (
+                    "spot"
+                    if shape == "spot_noactive"
+                    else ("curve" if shape == "curve_noactive" else ("bid_ask" if shape == "bid_ask" else "hybrid"))
+                )
+                ab = 0.75 if is_asym else 0.5
+                aa = 0.25 if is_asym else 0.5
+                sb = -1.0 if is_asym else 0.0
+                sa = 1.0 if is_asym else 0.0
+                templates.append((f"{shape}_w{width}_s{size}", base_shape, width, size, 0.7 * size, ab, aa, sb, sa))
+    for ab in (0.0, 0.25, 0.5, 0.75, 1.0):
+        for aa in (0.0, 0.25, 0.5, 0.75, 1.0):
+            templates.append((f"hybrid_grid_{ab}_{aa}", "hybrid", 4, 0.5, 0.5, ab, aa, 0.0, 0.0))
     return templates
 
 
@@ -262,9 +272,9 @@ def screen_configs_gpu(
         t_lam = xp.tensor(lam, device=dev, dtype=dtype)
         t_kap = xp.tensor(kap, device=dev, dtype=dtype)
         t_tgt = xp.tensor(tgt, device=dev, dtype=dtype)
-        t_margin = xp.tensor(min_imp + 3.0 * unc, device=dev, dtype=dtype)
+        t_margin = xp.tensor(min_imp + 1.85 * unc, device=dev, dtype=dtype)
     else:
-        t_lam, t_kap, t_tgt, t_margin = lam, kap, tgt, (min_imp + 3.0 * unc)
+        t_lam, t_kap, t_tgt, t_margin = lam, kap, tgt, (min_imp + 1.85 * unc)
 
     agg_alpha_pct = np.zeros(B, dtype=np.float64)
     agg_dd_pct = np.zeros(B, dtype=np.float64)
@@ -296,9 +306,9 @@ def screen_configs_gpu(
         rel_offsets = np.arange(-8, 9, dtype=np.int64)
         cand_wx = np.zeros((C, len(rel_offsets)), dtype=np.float64)
         cand_wy = np.zeros((C, len(rel_offsets)), dtype=np.float64)
-        for ci, (_nm, w, bf, af, ab, aa) in enumerate(templates):
-            wb = shape_weights(w, "hybrid", ab, 0.0)
-            wa = shape_weights(w, "hybrid", aa, 0.0)
+        for ci, (_nm, base_sh, w, bf, af, ab, aa, sb, sa) in enumerate(templates):
+            wb = shape_weights(w, base_sh, ab, sb)
+            wa = shape_weights(w, base_sh, aa, sa)
             for k in range(w):
                 # offset -(k+1) gets bid weight; offset +(k+1) gets ask weight
                 cand_wy[ci, 8 - (k + 1)] = bf * wb[k]
@@ -352,6 +362,13 @@ def screen_configs_gpu(
 
         log_rets = np.zeros(T, dtype=np.float64)
         log_rets[1:] = np.log(np.maximum(1e-18, data["prices"][1:]) / np.maximum(1e-18, data["prices"][:-1]))
+        dts = np.full(T, 60.0, dtype=np.float64)
+        dts[1:] = np.where(
+            data["timestamps"][1:] > data["timestamps"][:-1],
+            (data["timestamps"][1:] - data["timestamps"][:-1]).astype(np.float64),
+            60.0,
+        )
+        prev_regime = np.zeros(B, dtype=np.int8)
         bid_to_col = data["bid_to_col"]
         step_ratio = 1.0 + data["bin_step"] / 10000.0
 
@@ -414,21 +431,36 @@ def screen_configs_gpu(
                 is_open = np.sum(shares > 0, axis=1) > 0
                 active_steps = active_steps + is_open.astype(np.float64)
 
-            # Per-config regime metrics (lookback depends on config)
+            # Per-config time-normalized regime metrics & hysteresis matching classify()
             trends = np.zeros(B, dtype=np.float64)
             vols = np.zeros(B, dtype=np.float64)
             effs = np.zeros(B, dtype=np.float64)
             stress_flag = np.zeros(B, dtype=bool)
+            st_th = float(DEFAULTS["stressLogReturnThreshold"])
             for lb in np.unique(lookback):
                 mask_lb = lookback == lb
                 lo = max(1, t_idx - int(lb) + 2)
                 win_r = log_rets[lo : t_idx + 1]
+                win_dt = dts[lo : t_idx + 1]
                 if len(win_r) > 0:
                     tr_val = float(np.sum(win_r))
-                    vol_val = float(np.sqrt(np.sum(win_r * win_r)))
+                    span_sec = float(np.sum(win_dt))
+                    exp_span = len(win_r) * 60.0
+                    t_scale = min(2.5, max(0.25, math.sqrt(exp_span / span_sec))) if span_sec > 0 else 1.0
+                    vol_val = float(np.sqrt(np.sum(win_r * win_r))) * t_scale
                     path_val = float(np.sum(np.abs(win_r)))
                     eff_val = abs(tr_val) / path_val if path_val > 1e-9 else 0.0
-                    st_val = bool(np.any(win_r < -float(DEFAULTS["stressLogReturnThreshold"])))
+                    step_st = bool(np.any(win_r < -st_th * np.sqrt(np.maximum(1.0, win_dt) / 60.0)))
+                    cum_st = False
+                    acc_r = 0.0
+                    for k_idx in range(t_idx, lo - 1, -1):
+                        if (ts - float(data["timestamps"][k_idx - 1])) > 180.0:
+                            break
+                        acc_r += float(log_rets[k_idx])
+                        if acc_r < -1.5 * st_th:
+                            cum_st = True
+                            break
+                    st_val = step_st or cum_st
                 else:
                     tr_val, vol_val, eff_val, st_val = 0.0, 0.0, 0.0, False
                 trends[mask_lb] = tr_val
@@ -442,7 +474,11 @@ def screen_configs_gpu(
                 admitted = np.zeros(B, dtype=bool)
             else:
                 admitted = ~stress_flag
-            downtrend = admitted & (effs > eff_th) & (trends < -tr_th)
+            up_eff_th = np.where(prev_regime == 1, eff_th * 0.8, eff_th)
+            dn_eff_th = np.where(prev_regime == -1, eff_th * 0.8, eff_th)
+            uptrend = admitted & (effs > up_eff_th) & (trends > tr_th)
+            downtrend = admitted & (effs > dn_eff_th) & (trends < -tr_th)
+            prev_regime = np.where(uptrend, 1, np.where(downtrend, -1, 0)).astype(np.int8)
 
             # Map rel_offsets (-8..+8 around active_id) to columns in M
             rel_cols = [bid_to_col.get(aid + int(off), -1) for off in rel_offsets]
@@ -497,20 +533,22 @@ def screen_configs_gpu(
                 bin_liq_y = r_ax * r_bp + r_ay
                 pos_liq_y = dep_x * r_bp + dep_y
                 part_share = xp.where(bin_liq_y.view(1, 1, -1) > 0, pos_liq_y / (bin_liq_y.view(1, 1, -1) + pos_liq_y), 0.0)
-                # Expected fee capture over horizon across active bins [B, C]
+                # Expected fee capture over excursion cone [B, C] (rewards concentration inside +-amp)
                 d_step_vol = xp.tensor(step_vol_y * fee_rate, device=dev, dtype=dtype).view(B, 1)
-                # Approximate hit fraction across range (narrower active coverage earns higher per-bin share, lower hit prob)
-                hit_frac = xp.sum(xp.where(pos_liq_y > 0, part_share, 0.0), dim=2) / 8.0
-                exp_fee = d_step_vol * hit_frac
-                # Stress IL proxy from amp & stress_drop
                 d_amp = xp.tensor(amp, device=dev, dtype=dtype).view(B, 1)
-                stress_move = xp.clamp(d_amp * (step_ratio - 1.0) * 0.5, max=0.5)
+                abs_offs = xp.tensor(np.abs(rel_offs_sub).astype(np.float64), device=dev, dtype=dtype).view(1, 1, -1)
+                cone_norm = xp.clamp(2.0 * d_amp.unsqueeze(2), min=2.0)
+                visit_w = xp.where(abs_offs <= d_amp.unsqueeze(2), 1.0, 0.15) / cone_norm
+                hit_frac = xp.sum(xp.where(pos_liq_y > 0, part_share * visit_w, 0.0), dim=2)
+                exp_fee = d_step_vol * hit_frac
+                # Benchmark-matched incremental LP alpha shortfall proxy (no underlying HODL beta penalty)
+                stress_move = xp.clamp(1.5 * d_amp * (step_ratio - 1.0), max=0.5)
                 bid_tot = xp.sum(dep_y, dim=2)
                 ask_tot = xp.sum(dep_x, dim=2) * px
-                worst_loss = bid_tot * stress_move + ask_tot * stress_move * 0.5 + op_cost
+                alpha_loss = xp.maximum(0.5 * bid_tot * stress_move, 0.25 * ask_tot * stress_move) + op_cost
                 term_ratio = xp.where(nav_v.view(B, 1) > 1e-9, (ask_tot + bid_tot * 0.3) / nav_v.view(B, 1), 0.0)
                 exp_il = 0.25 * (bid_tot + ask_tot) * (stress_move ** 2)
-                cand_util = (exp_fee - exp_il - op_cost) - t_lam.view(B, 1) * worst_loss - t_kap.view(B, 1) * ((term_ratio - t_tgt.view(B, 1)) ** 2)
+                cand_util = (exp_fee - exp_il - op_cost) - t_lam.view(B, 1) * alpha_loss - t_kap.view(B, 1) * ((term_ratio - t_tgt.view(B, 1)) ** 2)
                 # Mask empty candidates
                 has_dep = (bid_tot + ask_tot) > 1e-6
                 cand_util = xp.where(has_dep, cand_util, -1e18)
@@ -566,15 +604,18 @@ def screen_configs_gpu(
                 pos_liq_y = dep_x * obs_bp[None, None, :] + dep_y
                 part_share = np.where(bin_liq_y[None, None, :] > 0, pos_liq_y / (bin_liq_y[None, None, :] + pos_liq_y), 0.0)
                 d_step_vol = (step_vol_y * fee_rate)[:, None]
-                hit_frac = np.sum(np.where(pos_liq_y > 0, part_share, 0.0), axis=2) / 8.0
+                abs_offs = np.abs(rel_offs_sub).astype(np.float64)[None, None, :]
+                cone_norm = np.maximum(2.0, 2.0 * amp[:, None, None])
+                visit_w = np.where(abs_offs <= amp[:, None, None], 1.0, 0.15) / cone_norm
+                hit_frac = np.sum(np.where(pos_liq_y > 0, part_share * visit_w, 0.0), axis=2)
                 exp_fee = d_step_vol * hit_frac
-                stress_move = np.minimum(0.5, amp * (step_ratio - 1.0) * 0.5)[:, None]
+                stress_move = np.minimum(0.5, 1.5 * amp * (step_ratio - 1.0))[:, None]
                 bid_tot = np.sum(dep_y, axis=2)
                 ask_tot = np.sum(dep_x, axis=2) * px
-                worst_loss = bid_tot * stress_move + ask_tot * stress_move * 0.5 + op_cost
+                alpha_loss = np.maximum(0.5 * bid_tot * stress_move, 0.25 * ask_tot * stress_move) + op_cost
                 term_ratio = np.where(nav_v[:, None] > 1e-9, (ask_tot + bid_tot * 0.3) / nav_v[:, None], 0.0)
                 exp_il = 0.25 * (bid_tot + ask_tot) * (stress_move ** 2)
-                cand_util = (exp_fee - exp_il - op_cost) - lam[:, None] * worst_loss - kap[:, None] * ((term_ratio - tgt[:, None]) ** 2)
+                cand_util = (exp_fee - exp_il - op_cost) - lam[:, None] * alpha_loss - kap[:, None] * ((term_ratio - tgt[:, None]) ** 2)
                 has_dep = (bid_tot + ask_tot) > 1e-6
                 cand_util = np.where(has_dep, cand_util, -1e18)
                 best_ci = np.argmax(cand_util, axis=1)
@@ -827,17 +868,39 @@ def run_gpu_sweep(
         if cid == 0:
             incumbent_bundle = {"row": row, "train": tr, "validation": va, "test": te}
         else:
-            if (
+            train_ok = (
                 tr["score"] is not None
                 and incumbent_bundle is not None
                 and incumbent_bundle["train"]["score"] is not None
                 and tr["riskBreaches"] <= incumbent_bundle["train"]["riskBreaches"]
                 and tr["score"] > incumbent_bundle["train"]["score"] + 1e-4
-            ):
-                if best_train_challenger is None or tr["score"] > best_train_challenger["train"]["score"]:
+            )
+            has_val = (
+                incumbent_bundle is not None
+                and incumbent_bundle["validation"]["segmentCount"] > 0
+                and incumbent_bundle["validation"]["score"] is not None
+            )
+            val_ok = (
+                not has_val
+                or (
+                    va["score"] is not None
+                    and va["riskBreaches"] <= incumbent_bundle["validation"]["riskBreaches"]
+                    and va["score"] > incumbent_bundle["validation"]["score"] + 1e-4
+                )
+            )
+            if train_ok and val_ok:
+                if best_train_challenger is None:
                     best_train_challenger = row
+                else:
+                    cur_key = (va["score"] if has_val else tr["score"], tr["score"])
+                    prev_key = (
+                        best_train_challenger["validation"]["score"] if has_val else best_train_challenger["train"]["score"],
+                        best_train_challenger["train"]["score"],
+                    )
+                    if cur_key > prev_key:
+                        best_train_challenger = row
 
-    # Evaluate Frozen Test once on the single Train-selected challenger
+    # Evaluate Frozen Test once on the single Train+Validation-gated challenger
     challenger_bundle: dict[str, Any] | None = None
     if best_train_challenger is not None:
         cov = best_train_challenger["overrides"]

@@ -61,8 +61,8 @@ def set_runtime_context(context: dict | None):
 
 # ─── Strategy Parameters (AGENT: tune these) ─────────────────────────────────
 
-NUM_BINS = 1400                     # bins per position (max 1400)
-SHAPE = "curve"                     # spot | curve | bid_ask
+NUM_BINS = 69                       # bins per position (max 1400)
+SHAPE = "spot"                      # spot | curve | bid_ask
 REBALANCE_THRESHOLD = 0.7           # rebalance when price is past this % of range
 MIN_CANDLES_BETWEEN_REBALANCE = 6   # cooldown between rebalances
 INITIAL_CAPITAL = config.INITIAL_CAPITAL

@@ -161,7 +161,7 @@ def build_experiment_record(
         "pool_address": pool_address,
         "pool_name": getattr(pool_config, "name", "Unknown"),
         "pool_bin_step_bps": getattr(pool_config, "bin_step_bps", None),
-        "pool_base_fee_pct": getattr(pool_config, "base_fee_bps", None),
+        "pool_base_fee_pct": getattr(pool_config, "base_fee_pct", None),
         "pool_protocol_fee_pct": getattr(pool_config, "protocol_fee_pct", None),
         "run_config": run_config or {},
         "label": label.strip().lower(),
