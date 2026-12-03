@@ -7,16 +7,17 @@ import {previewManagement} from './preview-management.mjs';
 import {previewPlans} from './preview-plans.mjs';
 import {scaledFloat} from './allocation-diagnostic.mjs';
 import {mapAllocation,principalForShares} from './paper-share-core.mjs';
-import {assert,errorCode} from './research-contract.mjs';
+import {assert,errorCode,validQuoteDecimals} from './research-contract.mjs';
 const raw=v=>{assert(typeof v==='string'&&/^\d{1,39}$/.test(v),'PAPER_ADAPTIVE_RAW');return BigInt(v)};
 export function adaptivePolicy(p){
  assert(p&&Number.isSafeInteger(p.cooldownSeconds)&&p.cooldownSeconds>=15&&p.cooldownSeconds<=86400&&Number.isSafeInteger(p.maxRebalances)&&p.maxRebalances>=0&&p.maxRebalances<=100&&Number.isFinite(p.maxTurnoverSol)&&p.maxTurnoverSol>0&&p.maxTurnoverSol<=100000,'PAPER_ADAPTIVE_POLICY');return {cooldownSeconds:p.cooldownSeconds,maxRebalances:p.maxRebalances,maxTurnoverSol:p.maxTurnoverSol};
 }
 // The tuned cooldown is a strategy preference, bounded below by the experiment control.
 // Absolute experiment loss limits are also upper bounds on modeled loss budgets.
-export function paperDecisionConfig(riskConfig,controls,tuning,policy){
+export function paperDecisionConfig(riskConfig,controls,tuning,policy,decimalsY=9){
  const checked=adaptivePolicy(controls),prefs=strategyTuning(tuning);
- const loss=Number(raw(policy.maxLossSolRaw))/1e9;
+ const qDec=validQuoteDecimals(decimalsY)?decimalsY:9;
+ const loss=Number(raw(policy.maxLossSolRaw))/10**qDec;
  assert(Number.isFinite(loss)&&loss>0,'PAPER_ADAPTIVE_LOSS_LIMIT');
  const cfg={...riskConfig,...checked,...prefs,cooldownSeconds:Math.max(checked.cooldownSeconds,prefs.cooldownSeconds??0),maxLossSol:Math.min(riskConfig.maxLossSol,loss)};
  E.config(cfg);
@@ -27,32 +28,33 @@ export function paperEnvironment(reviewed){
  return {...E.classify({market:latest,history:observations,lastTime:asOf,marks:[],fills:[]},cfg),markoutBasis:'UNAVAILABLE_OBSERVED_SHARE_SNAPSHOTS'};
 }
 export function restoreVirtualModel({state,row,snapshot,reviewed}){
- const {identity:i,map}=snapshotRows(snapshot),{cfg,latest,observations,asOf}=reviewed,p=row.points.at(-1);
+ const {identity:i,map}=snapshotRows(snapshot),{cfg,latest,observations,asOf}=reviewed,p=row.points.at(-1),xdec=i.sides[0].decimals,ydec=i.sides[1].decimals;
  assert(row.mode==='adaptive'&&['HOLD_ONLY','OPEN_PROXY'].includes(row.status)&&p.slot===i.slot&&state.pool===i.pool&&latest.pool===i.pool&&asOf>=latest.t,'PAPER_ADAPTIVE_SCOPE');
- const positionBins=(row.status==='OPEN_PROXY'?row.mapping?.rows??[]:[]).map(r=>{const b=map.get(r.binId),s=raw(b.liquiditySupplyRaw),v=raw(r.shareRaw);assert(s>0n&&v*10n<=s,'PAPER_ADAPTIVE_SHARE');return {id:r.binId,x:rawHuman(String(v*raw(b.amountXRaw)/s),i.sides[0].decimals),y:rawHuman(String(v*raw(b.amountYRaw)/s),9)}});
- const model=E.newState({pool:i.pool,entry:positionBins.length?'position':p.walletXRaw==='0'?'sol':'holding',meme:rawHuman(p.walletXRaw,i.sides[0].decimals),sol:rawHuman(p.walletYRaw,9),pendingFeeX:rawHuman(p.feeXRaw,i.sides[0].decimals),pendingFeeY:rawHuman(p.feeYRaw,9),positionBins,initialPrice:latest.ref.price,goal:state.adaptiveRequest.goal,allowDispose:false},cfg);
+ const positionBins=(row.status==='OPEN_PROXY'?row.mapping?.rows??[]:[]).map(r=>{const b=map.get(r.binId),s=raw(b.liquiditySupplyRaw),v=raw(r.shareRaw);assert(s>0n&&v*10n<=s,'PAPER_ADAPTIVE_SHARE');return {id:r.binId,x:rawHuman(String(v*raw(b.amountXRaw)/s),xdec),y:rawHuman(String(v*raw(b.amountYRaw)/s),ydec)}});
+ const model=E.newState({pool:i.pool,entry:positionBins.length?'position':p.walletXRaw==='0'?'sol':'holding',meme:rawHuman(p.walletXRaw,xdec),sol:rawHuman(p.walletYRaw,ydec),pendingFeeX:rawHuman(p.feeXRaw,xdec),pendingFeeY:rawHuman(p.feeYRaw,ydec),positionBins,initialPrice:latest.ref.price,goal:state.adaptiveRequest.goal,allowDispose:false},cfg);
  // Restore the frozen experiment capital rather than treating each management tick as a new investment.
- model.baseline={x:rawHuman(state.capital.xRaw,i.sides[0].decimals),y:rawHuman(state.capital.yRaw,9)};
- model.initialNav=rawHuman(row.initialNavYRaw,9);model.cost=rawHuman(p.costYRaw,9);
- model.claimed={x:rawHuman(row.claimedFeeXRaw??'0',i.sides[0].decimals),y:rawHuman(row.claimedFeeYRaw??'0',9)};
+ model.baseline={x:rawHuman(state.capital.xRaw,xdec),y:rawHuman(state.capital.yRaw,ydec)};
+ model.initialNav=rawHuman(row.initialNavYRaw,ydec);model.cost=rawHuman(p.costYRaw,ydec);
+ model.claimed={x:rawHuman(row.claimedFeeXRaw??'0',xdec),y:rawHuman(row.claimedFeeYRaw??'0',ydec)};
  model.feesEarned={x:model.claimed.x+model.pendingFees.x,y:model.claimed.y+model.pendingFees.y};
- model.lastActionTime=row.lastActionTime??Math.floor(state.frozenAt/1000);model.rebalances=row.rebalances??0;model.rebalanceTurnover=rawHuman(row.turnoverYRaw??'0',9);
- const actBin=map.get(i.activeId),actX=actBin?rawHuman(actBin.amountXRaw,i.sides[0].decimals):0,actY=actBin?rawHuman(actBin.amountYRaw,9):0,actTot=actX*latest.ref.price+actY;
+ model.lastActionTime=row.lastActionTime??Math.floor(state.frozenAt/1000);model.rebalances=row.rebalances??0;model.rebalanceTurnover=rawHuman(row.turnoverYRaw??'0',ydec);
+ const actBin=map.get(i.activeId),actX=actBin?rawHuman(actBin.amountXRaw,xdec):0,actY=actBin?rawHuman(actBin.amountYRaw,ydec):0,actTot=actX*latest.ref.price+actY;
  const activeBinRatio=actTot>0&&Number.isFinite(actY/actTot)?actY/actTot:(latest.activeBinRatio??null);
  model.lastRegime=state.observationLog?.market?.regime??null;
  if(latest.proxyMarkout)model.proxyMarkout=latest.proxyMarkout;
  model.history=observations.slice(0,-1);E.event(model,cfg,{...latest,activeBinRatio,id:'virtual-market:'+latest.id});
- const bins=[...map.values()],external=bins.flatMap(b=>{const x=rawHuman(b.amountXRaw,i.sides[0].decimals),y=rawHuman(b.amountYRaw,9);return x+y>0?[{id:b.binId,externalLiquiditySol:x*E.price(cfg,b.binId)+y}]:[]});
+ const bins=[...map.values()],external=bins.flatMap(b=>{const x=rawHuman(b.amountXRaw,xdec),y=rawHuman(b.amountYRaw,ydec);return x+y>0?[{id:b.binId,externalLiquiditySol:x*E.price(cfg,b.binId)+y}]:[]});
  if(external.length)E.event(model,cfg,{type:'POOL_STATE',id:'virtual-pool:'+i.rawHash,t:latest.t,bins:external});
  // The position is marked at the capture/analysis boundary, not the older quote timestamp.
  // Do not change any evidence timestamp or synthesize a newer MARKET observation.
  model.lastTime=asOf;
  return {model,identity:i,map,bins};
 }
-export function reentryBlock(row,cfg,asOf){
+export function reentryBlock(row,cfg,asOf,decimalsY=9){
  if(row.status!=='HOLD_ONLY')return null;
  if(row.lastActionTime!=null&&asOf-row.lastActionTime<(cfg.cooldownSeconds??0))return 'PAPER_ADAPTIVE_REENTRY_COOLDOWN';
- if((row.entries??0)>0&&((row.rebalances??0)>=cfg.maxRebalances||raw(row.turnoverYRaw??'0')>=scaledFloat(cfg.maxTurnoverSol,9)))return 'PAPER_ADAPTIVE_REENTRY_BUDGET';
+ const ydec=validQuoteDecimals(decimalsY)?decimalsY:9;
+ if((row.entries??0)>0&&((row.rebalances??0)>=cfg.maxRebalances||raw(row.turnoverYRaw??'0')>=scaledFloat(cfg.maxTurnoverSol,ydec)))return 'PAPER_ADAPTIVE_REENTRY_BUDGET';
  return null;
 }
 export function virtualManagement({state,row,snapshot,reviewed}){
@@ -63,11 +65,11 @@ export function virtualManagement({state,row,snapshot,reviewed}){
   return {modelStart,basis:'OBSERVED_SHARE_PROXY',binCount:mapped.mapping?.rows.length??0,principalXRaw:String(mapped.principalX),principalYRaw:String(mapped.principalY),walletXRaw:String(mapped.walletX),walletYRaw:String(mapped.walletY),costYRaw:String(mapped.cost),navYRaw:String(mapped.nav),turnoverYRaw:String(mapped.turnover)};
  };
  if(row.status==='HOLD_ONLY'){
-  const blocked=reentryBlock(row,cfg,asOf);
+  const blocked=reentryBlock(row,cfg,asOf,i.sides[1].decimals);
   if(blocked)return {status:'RESEARCH_PLAN_PREVIEW_UNVERIFIED',selected:null,reason:blocked};
   return previewPlans(model,cfg,{activeId:i.activeId,bins},{asOf,checkAllocation});
  }
- const position={position:'VIRTUAL:'+state.id},operations={position:position.position,asOf,lastActionTime:row.lastActionTime??Math.floor(state.frozenAt/1000),rebalances:row.rebalances??0,rebalanceTurnoverSol:rawHuman(row.turnoverYRaw??'0',9),spotTurnoverSol:0};
+ const position={position:'VIRTUAL:'+state.id},operations={position:position.position,asOf,lastActionTime:row.lastActionTime??Math.floor(state.frozenAt/1000),rebalances:row.rebalances??0,rebalanceTurnoverSol:rawHuman(row.turnoverYRaw??'0',i.sides[1].decimals),spotTurnoverSol:0};
  return previewManagement(model,cfg,{activeId:i.activeId,bins},{asOf,position,operations,virtualProtection:true,checkAllocation});
 }
 // Require a later observation and elapsed intent delay; always apply the current feasible plan.
@@ -82,7 +84,7 @@ export function adaptiveIntent({row,preview,slot,requestedAt,now,reviewHash,dela
  return {pending:{action,spec:selected.action.spec??null,slot,createdAt:now,reviewHash},apply:null,reason:'PAPER_ADAPTIVE_INTENT_PENDING'};
 }
 export function remapAdaptive({row,selected,snapshot,state,cfg}){
- const {identity:i,map}=snapshotRows(snapshot),pt=row.points.at(-1),opening=selected.action.type==='OPEN',cost=scaledFloat(opening?cfg.operationCostSol:selected.estimatedOperationCostSol,9,true);
+ const {identity:i,map}=snapshotRows(snapshot),ydec=i.sides[1].decimals,pt=row.points.at(-1),opening=selected.action.type==='OPEN',cost=scaledFloat(opening?cfg.operationCostSol:selected.estimatedOperationCostSol,ydec,true);
  const walletX=raw(pt.walletXRaw),walletY=raw(pt.walletYRaw),principalX=raw(pt.principalXRaw),principalY=raw(pt.principalYRaw),feeX=raw(pt.feeXRaw),feeY=raw(pt.feeYRaw);
  assert(cost<=walletY,'PAPER_ADAPTIVE_COST_UNFUNDED');
  const x=walletX+principalX+feeX,y=walletY+principalY+feeY-cost;
@@ -106,7 +108,7 @@ export function remapAdaptive({row,selected,snapshot,state,cfg}){
  const reentry=opening&&(row.entries??0)>0;
  assert(!reentry||(row.rebalances??0)<cfg.maxRebalances,'PAPER_ADAPTIVE_REENTRY_BUDGET');
  const turnover=opening&&!reentry?oldTurnover:oldTurnover+value(principalX,principalY)+value(dx,dy);
- assert(turnover<=scaledFloat(cfg.maxTurnoverSol,9)&&y-dy>=raw(state.policy.exitCostSolRaw),'PAPER_ADAPTIVE_TURNOVER_OR_RESERVE');
+ assert(turnover<=scaledFloat(cfg.maxTurnoverSol,ydec)&&y-dy>=raw(state.policy.exitCostSolRaw),'PAPER_ADAPTIVE_TURNOVER_OR_RESERVE');
  const principal=principalForShares(map,mapping.rows);
  return {mapping,walletX:x-dx,walletY:y-dy,principalX:principal.x,principalY:principal.y,cost,turnover,status:'OPEN_PROXY'};
 }
@@ -128,12 +130,12 @@ export function validatedAdaptiveRemap(args){
  // No forecast-specific allocation or fee engine; immediate mapped action is a labeled
  // conditional scenario, while actual Paper intent delay/revalidation remains unchanged.
 export function mappedScenarioStart(model,cfg,map,i,row,mapped,action){
- const state=structuredClone(model),xdec=i.sides[0].decimals;
+ const state=structuredClone(model),xdec=i.sides[0].decimals,ydec=i.sides[1].decimals;
  const human=(v,d)=>rawHuman(String(v),d);
- state.wallet={x:human(mapped.walletX,xdec),y:human(mapped.walletY,9)};
- state.bins=(mapped.mapping?.rows??[]).map(r=>{const b=map.get(r.binId),share=raw(r.shareRaw),supply=raw(b.liquiditySupplyRaw),x=human(share*raw(b.amountXRaw)/supply,xdec),y=human(share*raw(b.amountYRaw)/supply,9);return {id:r.binId,x,y,liquidity:x*E.price(cfg,r.binId)+y}});
- state.pendingFees=mapped.retainedFees?{x:human(mapped.retainedFees.x,xdec),y:human(mapped.retainedFees.y,9)}:{x:0,y:0};
+ state.wallet={x:human(mapped.walletX,xdec),y:human(mapped.walletY,ydec)};
+ state.bins=(mapped.mapping?.rows??[]).map(r=>{const b=map.get(r.binId),share=raw(r.shareRaw),supply=raw(b.liquiditySupplyRaw),x=human(share*raw(b.amountXRaw)/supply,xdec),y=human(share*raw(b.amountYRaw)/supply,ydec);return {id:r.binId,x,y,liquidity:x*E.price(cfg,r.binId)+y}});
+ state.pendingFees=mapped.retainedFees?{x:human(mapped.retainedFees.x,xdec),y:human(mapped.retainedFees.y,ydec)}:{x:0,y:0};
  if(!mapped.retainedFees)state.claimed={x:state.claimed.x+model.pendingFees.x,y:state.claimed.y+model.pendingFees.y};
- state.cost=model.cost+human(mapped.cost,9);state.rebalanceTurnover=human(mapped.turnover,9);state.rebalances=(row.rebalances??0)+(action==='REPOSITION'||action==='OPEN'&&(row.entries??0)>0?1:0);state.lastActionTime=state.lastTime;state.status=mapped.status==='OPEN_PROXY'?'OPEN':'FLAT';state.pending=null;
+ state.cost=model.cost+human(mapped.cost,ydec);state.rebalanceTurnover=human(mapped.turnover,ydec);state.rebalances=(row.rebalances??0)+(action==='REPOSITION'||action==='OPEN'&&(row.entries??0)>0?1:0);state.lastActionTime=state.lastTime;state.status=mapped.status==='OPEN_PROXY'?'OPEN':'FLAT';state.pending=null;
  return state;
 }

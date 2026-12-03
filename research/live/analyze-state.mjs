@@ -37,12 +37,12 @@ export async function analyzeState({state,req,review,plans=false,management=fals
   if(req.entry==='position'){
    const stream=state.streams['position:'+req.position],p=stream?.evidence?.report,snapshot=p?.snapshot;
    assert(stream?.status==='CAPTURED_UNVERIFIED'&&p?.status==='POSITION_CALCULATED_UNVERIFIED'&&p.position===req.position&&p.pool===m.pool&&p.slot===m.slot&&p.rawHash===m.rawHash,'position and market must be same raw capture/slot');
-   assert(snapshot?.pool===m.pool&&snapshot.position===req.position&&snapshot.slot===m.slot&&snapshot.decimalsX===m.decimalsX&&snapshot.decimalsY===9&&snapshot.binStep===String(m.binStep)&&snapshot.tokenOrientation==='MEME_X_SOL_Y'&&snapshot.tokenExtensions===false,'position snapshot mismatch');
+   assert(snapshot?.pool===m.pool&&snapshot.position===req.position&&snapshot.slot===m.slot&&snapshot.decimalsX===m.decimalsX&&snapshot.decimalsY===m.decimalsY&&snapshot.binStep===String(m.binStep)&&['MEME_X_SOL_Y','BASE_X_USDC_Y','BASE_X_USDT_Y'].includes(snapshot.tokenOrientation)&&snapshot.tokenExtensions===false,'position snapshot mismatch');
    positionReport=p;
    const calc=JSON.parse(K.stringify(K.reconcile(snapshot)));
    for(const r of calc.rows)own.set(r.binId,r);
-   request.positionBins=calc.rows.map(r=>({id:r.binId,x:rawHuman(r.principalX,m.decimalsX),y:rawHuman(r.principalY,9)}));
-   request.pendingFeeX=rawHuman(calc.totals.feeX,m.decimalsX);request.pendingFeeY=rawHuman(calc.totals.feeY,9);
+   request.positionBins=calc.rows.map(r=>({id:r.binId,x:rawHuman(r.principalX,m.decimalsX),y:rawHuman(r.principalY,m.decimalsY)}));
+   request.pendingFeeX=rawHuman(calc.totals.feeX,m.decimalsX);request.pendingFeeY=rawHuman(calc.totals.feeY,m.decimalsY);
   }
   const model=Engine.newState(request,cfg);
   const external=[];
@@ -50,7 +50,7 @@ export async function analyzeState({state,req,review,plans=false,management=fals
    const r=own.get(b.binId),x=BigInt(b.amountXRaw)-BigInt(r?.principalX??'0'),y=BigInt(b.amountYRaw)-BigInt(r?.principalY??'0');
    assert(x>=0n&&y>=0n,'own position exceeds observed pool principal');
    if(x===0n&&y===0n)continue;
-   const px=Engine.price(cfg,b.binId),liquidity=rawHuman(x.toString(),m.decimalsX)*px+rawHuman(y.toString(),9);
+   const px=Engine.price(cfg,b.binId),liquidity=rawHuman(x.toString(),m.decimalsX)*px+rawHuman(y.toString(),m.decimalsY);
    assert(finite(liquidity,Number.MIN_VALUE),'invalid bin liquidity');external.push({id:b.binId,externalLiquiditySol:liquidity});
   }
   assert([...own.keys()].every(id=>m.bins.some(b=>b.binId===id)),'position bin absent from market coverage');

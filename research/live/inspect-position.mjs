@@ -4,7 +4,8 @@ import {parseArgs} from 'node:util';
 import anchor from '@coral-xyz/anchor';
 import {Connection,PublicKey} from '@solana/web3.js';
 import {createProgram,wrapPosition,getBinArrayIndexesCoverage,deriveBinArray,getBinArrayLowerUpperBinId,POSITION_MAX_LENGTH} from './sdk-runtime.mjs';
-import {TOKEN_PROGRAM_ID,NATIVE_MINT,unpackMint,getExtensionTypes} from '@solana/spl-token';
+import {TOKEN_PROGRAM_ID,unpackMint,getExtensionTypes} from '@solana/spl-token';
+import {quoteInfo} from './research-contract.mjs';
 import {readCapture,PROGRAM,SDK_COMMIT,IDL_BLOB,blob} from './inspect-pool.mjs';
 import {IntegerKernel as K} from '../integer.mjs';
 import {positionBinFields} from './position-bin-fields.mjs';
@@ -45,7 +46,7 @@ async function main(){
  report.requiredAccounts.push(...arrayEntries.map(a=>a.address));report.missing=report.requiredAccounts.filter(a=>!accounts.get(a));
  if(report.missing.length){output();return;}
  function mint(a){const info=accounts.get(a);assert(info&&!info.executable&&info.owner.equals(TOKEN_PROGRAM_ID),'unsupported token program');const v=unpackMint(new PublicKey(a),info,TOKEN_PROGRAM_ID);assert(v.isInitialized&&!getExtensionTypes(v.tlvData).length,'unsupported mint');return v;}
- const x=mint(miX),y=mint(miY);assert(miY===NATIVE_MINT.toBase58()&&miX!==miY&&y.decimals===9,'unsupported MEME_X_SOL_Y orientation');
+ const x=mint(miX),y=mint(miY),qInfo=quoteInfo(miY);assert(qInfo&&miX!==miY&&y.decimals===qInfo.decimals,'unsupported quote token orientation');
  const shares=pos.liquidityShares(),fees=pos.feeInfos();
  assert(shares.length>=width&&fees.length>=width,'position bin data incomplete');
  const bins=new Map(),versions=new Set();
@@ -56,7 +57,7 @@ async function main(){
   const [start,end]=getBinArrayLowerUpperBinId(new anchor.BN(e.index)).map(n=>n.toNumber());assert(end-start===69,'invalid array bounds');
   versions.add(arr.version);for(let i=0;i<70;i++)bins.set(start+i,{bin:arr.bins[i],version:arr.version});
  }
- const snapshot={sdkCommit:SDK_COMMIT,pool:m.pool,position,slot:m.contextSlot,tokenOrientation:'MEME_X_SOL_Y',tokenExtensions:false,decimalsX:x.decimals,decimalsY:y.decimals,binStep:raw(pair.bin_step),bins:[]};
+ const snapshot={sdkCommit:SDK_COMMIT,pool:m.pool,position,slot:m.contextSlot,tokenOrientation:qInfo.orientation,tokenExtensions:false,decimalsX:x.decimals,decimalsY:y.decimals,binStep:raw(pair.bin_step),bins:[]};
  for(let i=0;i<width;i++){
   const id=lo+i,b=bins.get(id),f=fees[i];assert(b&&f,'missing position bin or checkpoint');
   snapshot.bins.push(positionBinFields(b.bin,b.version,id,shares[i],f,{allowV2}));

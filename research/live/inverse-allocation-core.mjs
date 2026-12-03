@@ -24,7 +24,7 @@ export function compareInverse(d,market,estimate,maxAmountErrorBps){
   assert(meme.targetRaw===d.totalMemeRaw&&sol.targetRaw===d.totalSolRaw,'INTEGER_TOTAL_MISMATCH');
   const active=rows.find(b=>b.binId===market.activeId)??null;
   const droppedBins=rows.filter(b=>(raw(b.targetMemeRaw)+raw(b.targetSolRaw)>0n)&&(raw(b.estimatedMemeRaw)+raw(b.estimatedSolRaw)===0n)).map(b=>b.binId);
-  const detail={meme,sol,active,droppedBins,maxAmountErrorBps,rows,comparison:'SDK_HELPER_ESTIMATE_VS_INTEGER_RESEARCH_TARGET',decimalsX:d.decimalsX,decimalsY:9};
+  const detail={meme,sol,active,droppedBins,maxAmountErrorBps,rows,comparison:'SDK_HELPER_ESTIMATE_VS_INTEGER_RESEARCH_TARGET',decimalsX:d.decimalsX,decimalsY:d.decimalsY??9};
   if(droppedBins.length)return block('INVERSE_DROPPED_BINS',detail);
   if(Math.max(meme.absoluteErrorBps,sol.absoluteErrorBps)>maxAmountErrorBps)return block('INVERSE_AMOUNT_ERROR_EXCEEDED',detail);
   return {status:'SDK_INVERSE_ESTIMATE_ONLY',decisionReady:false,executionReady:false,signingAvailable:false,...detail,limitations:['SDK helper estimate is not an on-chain result.','No instruction, fee, account debit or simulation has been verified.']};

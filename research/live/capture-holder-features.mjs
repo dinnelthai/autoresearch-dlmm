@@ -12,6 +12,7 @@ const genesis='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 export function holderIndexFilters(program,mint){return [...(program.equals(TOKEN_PROGRAM_ID)?[{dataSize:165}]:[]),{memcmp:{offset:0,bytes:mint}}]}
 export async function captureHolderFeatures(m,{endpoint=process.env.SOLANA_RPC_URL,archive,fetcher=fetch}={}){
  assert(endpoint&&typeof archive==='function'&&Number.isSafeInteger(m.slot)&&m.slot>=0&&Number.isInteger(m.decimalsX),'HOLDER_RPC_NOT_CONFIGURED');
+ assert(m.mintX!=='So11111111111111111111111111111111111111112','HOLDER_NATIVE_MINT_NOT_APPLICABLE');
  const mint=key(m.mintX),transport=createReadRpc(endpoint,{fetcher,maxBytes:16*1024*1024,timeoutMs:12000,totalMs:20000,maxAttempts:2});
  let id=0;const files=[];
  async function read(method,params,file){

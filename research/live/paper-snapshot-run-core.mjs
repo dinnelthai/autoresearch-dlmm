@@ -3,7 +3,7 @@ import {IntegerKernel as K} from '../integer.mjs';
 import {mapPaperPlans,principalForShares as principal} from './paper-share-core.mjs';
 import {adaptiveIntent,validatedAdaptiveRemap,reentryBlock} from './paper-adaptive-core.mjs';
 import {snapshotRows,intervalFees,INTERVAL_FEE_BASIS} from './paper-fee-core.mjs';
-import {assert,hash,errorCode} from './research-contract.mjs';
+import {assert,hash,errorCode,validQuoteOrientation} from './research-contract.mjs';
 const raw=(v,bits=128)=>{assert(typeof v==='string'&&/^\d{1,39}$/.test(v)&&BigInt(v)<(1n<<BigInt(bits)),'PAPER_SNAPSHOT_RAW_INVALID');return BigInt(v)};
 const s=v=>v.toString(),Q=K.Q;
 export const PAPER_SNAPSHOT_LIMIT=200000;
@@ -13,7 +13,7 @@ function appendPoint(row,point){const points=[...row.points,point];return {point
 const modes=['NO_LP','spot','curve','bid_ask','hybrid','asymmetric','hybrid_grid','adaptive'];
 function facts(snapshot){
  const {identity:i,map}=snapshotRows(snapshot),active=map.get(i.activeId);
- assert(active&&raw(active.priceQ64Raw)>0n&&i.sides?.length===2&&i.sides[1].decimals===9,'PAPER_SNAPSHOT_MARK_UNAVAILABLE');
+ assert(active&&raw(active.priceQ64Raw)>0n&&i.sides?.length===2&&validQuoteOrientation(i.orientation,i.sides[1].decimals),'PAPER_SNAPSHOT_MARK_UNAVAILABLE');
  const p=snapshot.proof,requested=Date.parse(p?.requestedAt),received=Date.parse(p?.receivedAt);
  assert(typeof p?.path==='string'&&hash(p.manifestHash)&&p.accountsHash===i.rawHash&&Number.isFinite(requested)&&Number.isFinite(received)&&requested<=received,'PAPER_SNAPSHOT_TIME_OR_PROOF');
  return {i,map,price:raw(active.priceQ64Raw),proof:p,requested,received};
@@ -47,7 +47,7 @@ export function openSnapshotExperiment({id,snapshot,report,budget,policy,backend
    return {...base,points:[pt],pointsDropped:0,maxDrawdownBps:pt.drawdownBps,claimedFeeXRaw:'0',claimedFeeYRaw:'0',...(r.mode==='adaptive'?{entries:opened?1:0}: {})};
   }catch(e){return {...base,status:'BLOCKED',reason:errorCode(e,'PAPER_SNAPSHOT_OPEN_FAILED')}}
  });
- return {schemaVersion:1,scope:'PAPER_SNAPSHOT_FIXED_SHARE_ONLY',...(adaptiveOnly?{strategyScope:'ADAPTIVE_ONLY'}:{}),status:'SNAPSHOT_RESEARCH_UNVERIFIED',id,pool:a.i.pool,mintX:a.i.mintX,mintY:a.i.mintY,decimalsX:a.i.sides[0].decimals,decimalsY:9,frozenAt,backendHash,policy:{...policy,exitCostSolRaw:s(exitCost),maxLossSolRaw:s(maxLoss)},capital:{xRaw:s(capital.x),yRaw:s(capital.y)},opening:{slot:a.i.slot,proof:a.proof,priceQ64Raw:s(a.price)},last:{slot:a.i.slot,proof:a.proof},snapshotCount:1,feeBasis:PAPER_FEE_BASIS,gapCount:0,rows,decisionReady:false,executionReady:false,pnlReady:false,protocolExact:false,coverageVerified:false,calibrated:false,limitations:['Observed-share principal and cumulative interval-diluted fee estimates; not an added-liquidity counterfactual or a guaranteed lower bound. No undiluted or swap replay fees added.','Fee dilution uses mean external supply at each pair of observed endpoints; intervening supply changes and trade paths are unknown.','Active Bin Q64 mark in raw Y units; not independent reference or executable exit value.','Virtual exits and repositions use same-snapshot accounting marks and declared costs; no actual realized PnL or guaranteed execution.','Initial plan frozen locally; capture timestamps and local archive integrity do not prove independent causal provenance.','Latest 1000 points retained per strategy; lifetime peak, max sampled drawdown and claimed fees retained. Not a complete historical series.']};
+ return {schemaVersion:1,scope:'PAPER_SNAPSHOT_FIXED_SHARE_ONLY',...(adaptiveOnly?{strategyScope:'ADAPTIVE_ONLY'}:{}),status:'SNAPSHOT_RESEARCH_UNVERIFIED',id,pool:a.i.pool,mintX:a.i.mintX,mintY:a.i.mintY,decimalsX:a.i.sides[0].decimals,decimalsY:a.i.sides[1].decimals,frozenAt,backendHash,policy:{...policy,exitCostSolRaw:s(exitCost),maxLossSolRaw:s(maxLoss)},capital:{xRaw:s(capital.x),yRaw:s(capital.y)},opening:{slot:a.i.slot,proof:a.proof,priceQ64Raw:s(a.price)},last:{slot:a.i.slot,proof:a.proof},snapshotCount:1,feeBasis:PAPER_FEE_BASIS,gapCount:0,rows,decisionReady:false,executionReady:false,pnlReady:false,protocolExact:false,coverageVerified:false,calibrated:false,limitations:['Observed-share principal and cumulative interval-diluted fee estimates; not an added-liquidity counterfactual or a guaranteed lower bound. No undiluted or swap replay fees added.','Fee dilution uses mean external supply at each pair of observed endpoints; intervening supply changes and trade paths are unknown.','Active Bin Q64 mark in raw Y units; not independent reference or executable exit value.','Virtual exits and repositions use same-snapshot accounting marks and declared costs; no actual realized PnL or guaranteed execution.','Initial plan frozen locally; capture timestamps and local archive integrity do not prove independent causal provenance.','Latest 1000 points retained per strategy; lifetime peak, max sampled drawdown and claimed fees retained. Not a complete historical series.']};
 }
 export function advanceSnapshotExperiment(state,{previous,snapshot,backendHash,now,exit=false}){
  assert(state?.scope==='PAPER_SNAPSHOT_FIXED_SHARE_ONLY'&&state.status==='SNAPSHOT_RESEARCH_UNVERIFIED'&&state.backendHash===backendHash&&state.feeBasis===PAPER_FEE_BASIS&&state.executionReady===false&&state.pnlReady===false&&Number.isSafeInteger(state.snapshotCount)&&state.snapshotCount<PAPER_SNAPSHOT_LIMIT&&Array.isArray(state.rows)&&(state.strategyScope==='ADAPTIVE_ONLY'?state.rows.length===2&&state.rows[0].mode==='NO_LP'&&state.rows[1].mode==='adaptive':state.rows.length===8&&state.rows.every((r,i)=>r.mode===modes[i])),'PAPER_SNAPSHOT_CHECKPOINT_SCOPE');
@@ -97,7 +97,7 @@ export function updateAdaptiveSnapshot(state,{snapshot,reviewed,preview,reviewHa
  const c=facts(snapshot);assert(state.last.slot===c.i.slot&&state.last.proof.accountsHash===c.proof.accountsHash,'PAPER_ADAPTIVE_POINT_SCOPE');
  const intent=adaptiveIntent({row,preview,slot:c.i.slot,requestedAt:c.requested,now,reviewHash,delaySeconds:Math.max(1,reviewed.cfg.executionDelaySeconds)});
  let next={...row,pendingAdaptive:intent.pending,adaptiveReason:intent.reason,adaptiveDecisions:(row.adaptiveDecisions??0)+(preview?.selected&&(preview.selected.feasible===true||preview.selected.protectiveExecution===true)?1:0)};
- const blocked=reentryBlock(row,reviewed.cfg,reviewed.asOf??reviewed.latest.t);
+ const blocked=reentryBlock(row,reviewed.cfg,reviewed.asOf??reviewed.latest.t,state.decimalsY??9);
  if(blocked)return {...state,rows:state.rows.map(r=>r===row?{...next,pendingAdaptive:null,adaptiveReason:blocked}:r)};
  if(intent.apply){
   try{

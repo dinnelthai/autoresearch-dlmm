@@ -1,13 +1,13 @@
 // SDK position fee checkpoint arithmetic + explicitly hypothetical dilution model.
 import {IntegerKernel as K} from '../integer.mjs';
-import {assert,hash,poolAddress,errorCode} from './research-contract.mjs';
+import {assert,hash,poolAddress,errorCode,validQuoteOrientation} from './research-contract.mjs';
 const raw=(v,bits=128)=>{assert(typeof v==='string'&&/^\d{1,39}$/.test(v)&&BigInt(v)<(1n<<BigInt(bits)),'PAPER_FEE_RAW_INVALID');return BigInt(v)};
 const text=v=>v.toString();
 const SCOPE='PAPER_FEE_GROWTH_DIAGNOSTIC_ONLY';
 const limits=['openOrderAmountRaw','totalProcessingOrderAmountRaw','processedOrderRemainingAmountRaw'];
 export function snapshotRows(s){
  const i=s?.identity,b=s?.bins;
- assert(i?.status==='IDENTITY_CHECKED_UNVERIFIED'&&i.orientation==='MEME_X_SOL_Y'&&poolAddress(i.pool)&&poolAddress(i.mintX)&&poolAddress(i.mintY)&&i.mintX!==i.mintY&&Number.isSafeInteger(i.slot)&&i.slot>=0&&hash(i.rawHash)&&i.sdkCommit===K.SDK_COMMIT&&b?.status==='BITMAP_COVERAGE_CHECKED_UNVERIFIED'&&['pool','slot','rawHash','mintX','mintY','binStep','activeId','sdkCommit','idlBlob'].every(k=>i[k]===b[k]),'PAPER_FEE_SNAPSHOT_SCOPE');
+ assert(i?.status==='IDENTITY_CHECKED_UNVERIFIED'&&['MEME_X_SOL_Y','BASE_X_USDC_Y','BASE_X_USDT_Y'].includes(i.orientation)&&(!i.sides||(i.sides.length===2&&validQuoteOrientation(i.orientation,i.sides[1]?.decimals)))&&poolAddress(i.pool)&&poolAddress(i.mintX)&&poolAddress(i.mintY)&&i.mintX!==i.mintY&&Number.isSafeInteger(i.slot)&&i.slot>=0&&hash(i.rawHash)&&i.sdkCommit===K.SDK_COMMIT&&b?.status==='BITMAP_COVERAGE_CHECKED_UNVERIFIED'&&['pool','slot','rawHash','mintX','mintY','binStep','activeId','sdkCommit','idlBlob'].every(k=>i[k]===b[k]),'PAPER_FEE_SNAPSHOT_SCOPE');
  assert(Array.isArray(b.arrays)&&b.arrays.length<=98&&b.coverage?.expected===b.arrays.length&&b.coverage?.decoded===b.arrays.length&&b.coverage?.missing===0&&b.coverage?.unsupported===0,'PAPER_FEE_BIN_COVERAGE');
  const map=new Map();
  for(const a of b.arrays){assert([2,3].includes(a.version)&&Array.isArray(a.bins)&&a.bins.length===70,'PAPER_FEE_BIN_LAYOUT');for(const r of a.bins){assert(Number.isSafeInteger(r.binId)&&!map.has(r.binId),'PAPER_FEE_BIN_ID');map.set(r.binId,{...r,version:a.version})}}

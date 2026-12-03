@@ -16,12 +16,12 @@ $('paperFile').addEventListener('change',async()=>{const g=++paperGeneration;pap
 $('clearPaper').addEventListener('click',()=>{paperGeneration++;paperCheckpoint=null;$('paperFile').value='';renderPaper();put('paperStatus','请导入已生成的模拟检查点。')});
 
 let paperAutoGeneration=0,paperAutoBusy=false,paperAutoReading=false,paperAutoData=null;
-function paperSolRaw(v){if(typeof v!=='string'||!/^\d+(\.\d{1,9})?$/.test(v)||v.length>30)throw Error('请输入最多9位小数的 SOL 金额');const [a,b='']=v.split('.');return (BigInt(a)*1000000000n+BigInt(b.padEnd(9,'0')||'0')).toString()}
-function paperSignedSol(v){if(typeof v!=='string'||! /^-?\d{1,80}$/.test(v))return '—';const n=BigInt(v),a=n<0n?-n:n;return (n<0n?'-':'')+(a/1000000000n).toString()+'.'+(a%1000000000n).toString().padStart(9,'0').slice(0,6)}
+function paperSolRaw(v,decimals=9){const d=decimals===6?6:9,re=new RegExp('^\\d+(\\.\\d{1,'+d+'})?$');if(typeof v!=='string'||!re.test(v)||v.length>30)throw Error('请输入最多'+d+'位小数的报价资产金额');const [a,b='']=v.split('.'),u=10n**BigInt(d);return (BigInt(a)*u+BigInt(b.padEnd(d,'0')||'0')).toString()}
+function paperSignedSol(v,decimals=9){if(typeof v!=='string'||! /^-?\d{1,80}$/.test(v))return '—';const d=decimals===6?6:9,u=10n**BigInt(d),n=BigInt(v),a=n<0n?-n:n;return (n<0n?'-':'')+(a/u).toString()+'.'+(a%u).toString().padStart(d,'0').slice(0,6)}
 function renderAutoPaper(r){
  paperAutoData=r;const body=$('paperAutoRows');body.replaceChildren();
  $('paperAutoPause').disabled=paperAutoBusy||!r?.running;$('paperAutoStart').disabled=paperAutoBusy||!!r?.running;
- const x=r?.rows?.find(v=>v.mode==='adaptive'),v=x?.latest;
+ const x=r?.rows?.find(v=>v.mode==='adaptive'),v=x?.latest,qDec=r?.decimalsY===6?6:9;
  const statusLabels={NO_EXPERIMENT:'尚未启动',WAITING_FOR_OBSERVATION:'等待新快照',UPDATED_UNVERIFIED:'观察中',BLOCKED:'数据或模型阻塞',PAUSED:'已暂停',ENDPOINT_OBSERVED:'已完成',MISSED_ENDPOINT:'观察期限缺失',SNAPSHOT_LIMIT_REACHED:'达到快照上限'};
  const status=r?statusLabels[r.status]??r.status:'等待读取状态',d=r?.currentDecision,range=r?.positionRange;
  const badge=$('workspaceRunBadge');badge.textContent=status;badge.dataset.state=r?.status==='BLOCKED'?'error':r?.running&&r?.checkpointFresh?'live':'idle';
@@ -33,14 +33,14 @@ function renderAutoPaper(r){
  put('workspaceReason',d?.reason?reasonText(d.reason):r?.reason?reasonText(r.reason):x?.adaptiveReason?reasonText(x.adaptiveReason):'—');
  put('workspaceCandidates',d?((reportRegimes[d.regime]??d.regime??'市场未知')+' · '+(d.feasibleCount??'—')+'/'+(d.candidateCount??'—')+' 可行'):'—');
  put('workspaceDecisionTime',Number.isFinite(d?.observedAt)?new Date(d.observedAt).toLocaleTimeString()+(r.checkpointFresh?'':' · 历史观察'):'—');
- for(const [id,val] of [['paperLiveNav',v?.navYRaw],['paperLivePnl',v?.pnlYRaw],['paperLiveAlpha',v?.excessVsHoldYRaw],['paperLiveFee',v?.totalFeeMarkYRaw??v?.totalFeeYRaw]]){put(id,paperSignedSol(val));const el=$(id);delete el.dataset.sign;if((id==='paperLivePnl'||id==='paperLiveAlpha')&&typeof val==='string'&&/^-?\d{1,80}$/.test(val)){const n=BigInt(val);el.dataset.sign=n>0n?'positive':n<0n?'negative':'neutral'}}
+ for(const [id,val] of [['paperLiveNav',v?.navYRaw],['paperLivePnl',v?.pnlYRaw],['paperLiveAlpha',v?.excessVsHoldYRaw],['paperLiveFee',v?.totalFeeMarkYRaw??v?.totalFeeYRaw]]){put(id,paperSignedSol(val,qDec));const el=$(id);delete el.dataset.sign;if((id==='paperLivePnl'||id==='paperLiveAlpha')&&typeof val==='string'&&/^-?\d{1,80}$/.test(val)){const n=BigInt(val);el.dataset.sign=n>0n?'positive':n<0n?'negative':'neutral'}}
  put('paperLiveDrawdown',Number.isFinite(v?.maxDrawdownBps)?fmt(v.maxDrawdownBps/100)+'%':'—');
  put('paperLiveEntries',x?String(x.entries??'—')+' / '+String(x.rebalances??'—'):'—');
  if(!r){put('paperAutoStatus','等待当前 Pool 的实验状态');$('paperAutoStatus').dataset.state='normal';return}
  const summary=[r.status,r.reason,r.checkpointFresh?'最近观察':'非当前观察',r.slot!=null?'Slot '+r.slot+' · '+r.snapshotCount+' 个快照':null,r.window? (r.window.days<1?Math.round(r.window.days*1440)+'分钟':r.window.days+'天')+' · '+r.window.status:null,r.adaptiveInputBasis,r.comparison?'估值有效 '+r.comparison.pairedStrategies+'/'+r.comparison.totalStrategies+' · 缺口 '+r.comparison.gapCount:null,r.comparison?.completedEvaluation?.rows?.length?'期末观察分 '+r.comparison.completedEvaluation.rows[0].mode+' '+fmt(r.comparison.completedEvaluation.rows[0].scoreBps)+' bps':null];
  put('paperAutoStatus',[status,r.reason?reasonText(r.reason):null,x?.adaptiveReason?reasonText(x.adaptiveReason):null,r.snapshotCount!=null?r.snapshotCount+' 次快照':null].filter(Boolean).join(' · '));
  $('paperAutoStatus').title=summary.filter(Boolean).join(' · ');$('paperAutoStatus').dataset.state=r.status==='BLOCKED'?'error':'normal';
- for(const x of r.rows){const tr=document.createElement('tr');cell(tr,x.mode==='NO_LP'?'No LP / HODL':names[x.mode]??x.mode);cell(tr,x.status+(x.reason?' · '+x.reason:'')+(x.adaptiveReason?' · '+x.adaptiveReason:'')+(x.mode==='adaptive'?' · 开仓 '+(x.entries??'—')+' · 调仓/再入场 '+x.rebalances:''));cell(tr,paperSignedSol(x.initialNavYRaw));for(const k of ['navYRaw','pnlYRaw','excessVsHoldYRaw','costYRaw'])cell(tr,paperSignedSol(x.latest?.[k]));cell(tr,Number.isFinite(x.latest?.maxDrawdownBps)?fmt(x.latest.maxDrawdownBps/100)+'%':'—');body.append(tr)}
+ for(const x of r.rows){const tr=document.createElement('tr');cell(tr,x.mode==='NO_LP'?'No LP / HODL':names[x.mode]??x.mode);cell(tr,x.status+(x.reason?' · '+x.reason:'')+(x.adaptiveReason?' · '+x.adaptiveReason:'')+(x.mode==='adaptive'?' · 开仓 '+(x.entries??'—')+' · 调仓/再入场 '+x.rebalances:''));cell(tr,paperSignedSol(x.initialNavYRaw,qDec));for(const k of ['navYRaw','pnlYRaw','excessVsHoldYRaw','costYRaw'])cell(tr,paperSignedSol(x.latest?.[k],qDec));cell(tr,Number.isFinite(x.latest?.maxDrawdownBps)?fmt(x.latest.maxDrawdownBps/100)+'%':'—');body.append(tr)}
 }
 function validateAutoPaper(r,scope){if(r?.scope!=='PAPER_AUTO_RESEARCH_ONLY'||r.pool!==scope||typeof r.running!=='boolean'||!Array.isArray(r.rows)||r.rows.length>8)throw Error('模拟服务响应不符');return r}
 async function refreshPaperAuto(){
@@ -66,7 +66,8 @@ $('paperAutoStart').addEventListener('click',async()=>{
  const p=target;try{
   if(!target)throw Error('请先选择 Pool');if(!$('request').reportValidity())throw Error('请检查本金及风险参数');$('request').requestSubmit($('checkDraft'));if(!draft||draft.pool!==p)throw Error($('draftStatus').textContent||'本金或风险参数未通过检查');const d=draft;
   const dd=number('paperAutoDrawdown')*100,gap=number('paperAutoGap');if(!Number.isFinite(dd)||Math.abs(dd-Math.round(dd))>1e-8||dd<1||dd>10000||!Number.isInteger(gap))throw Error('风险参数无效');
-  const policy={evaluationDays:Number($('paperEvaluationDays').value),maxDrawdownBps:Math.round(dd),maxGapSeconds:gap,maxLossSolRaw:paperSolRaw($('paperAutoLoss').value.trim()),exitCostSolRaw:paperSolRaw($('paperAutoExitCost').value.trim())};
+  const sDec=serviceMarket?.pool===p&&serviceMarket.decimalsY===6?6:9;
+  const policy={evaluationDays:Number($('paperEvaluationDays').value),maxDrawdownBps:Math.round(dd),maxGapSeconds:gap,maxLossSolRaw:paperSolRaw($('paperAutoLoss').value.trim(),sDec),exitCostSolRaw:paperSolRaw($('paperAutoExitCost').value.trim(),sDec)};
   policy.adaptive={cooldownSeconds:number('paperAdaptiveCooldown'),maxRebalances:number('paperAdaptiveCount'),maxTurnoverSol:number('paperAdaptiveTurnover')};
   paperAutoBusy=true;paperAutoGeneration++;$('paperAutoStart').disabled=true;put('paperAutoStatus','正在生成并冻结虚拟方案…');
   const res=await terminalPost('/api/terminal/paper-start',{draft:d,policy},45000),r=await res.json();
@@ -83,7 +84,7 @@ async function refreshPaperPools(){
  try{
   const res=await terminalGet('/api/terminal/paper-pools',null),r=await res.json();
   if(!res.ok||r.scope!=='PAPER_MULTI_POOL_RESEARCH_ONLY'||!Array.isArray(r.pools)||r.pools.length>9||new Set(r.pools.map(x=>x.pool)).size!==r.pools.length||r.pools.some(x=>!addr(x.pool)||!Array.isArray(x.rows)))throw Error('多池状态无效');
-  body.replaceChildren();for(const x of r.pools){const tr=document.createElement('tr');cell(tr,x.pool);cell(tr,x.status+(x.reason?' · '+x.reason:''));cell(tr,x.snapshotCount??'—');cell(tr,paperSignedSol(x.rows.find(v=>v.mode==='adaptive')?.latest?.excessVsHoldYRaw));cell(tr,x.checkpointFresh?'最近观察 · 未验证':'历史或不可用');body.append(tr)}
+  body.replaceChildren();for(const x of r.pools){const tr=document.createElement('tr');cell(tr,x.pool);cell(tr,x.status+(x.reason?' · '+x.reason:''));cell(tr,x.snapshotCount??'—');cell(tr,paperSignedSol(x.rows.find(v=>v.mode==='adaptive')?.latest?.excessVsHoldYRaw,x.decimalsY));cell(tr,x.checkpointFresh?'最近观察 · 未验证':'历史或不可用');body.append(tr)}
   put('paperPoolsStatus',r.pools.length+' 个配置池 · '+r.pools.filter(x=>x.running===true).length+' 个活动实验 · 独立观察');
  }catch(e){body.replaceChildren();put('paperPoolsStatus','读取失败：'+e.message)}
  finally{paperPoolsReading=false}
@@ -99,12 +100,12 @@ const regimeColors=['#16a34a','#0891b2','#ea580c','#ca8a04','#64748b','#dc2626',
 let researchReport=null,reportGeneration=0,reportBusy=false;
 const reportName=m=>m==='NO_LP'?'HODL':m==='adaptive'?'Adaptive':names[m]??m;
 const reportDuration=ms=>Number.isFinite(ms)?(ms/3600000).toFixed(2)+' h':'—';
-const reportSol=v=>v==null?'—':paperSignedSol(v);
+const reportSol=(v,d=researchReport?.decimalsY)=>v==null?'—':paperSignedSol(v,d);
 function clearPaperReport(){reportGeneration++;researchReport=null;$('paperCompareAdd').disabled=true;$('paperReportContent').hidden=true;$('paperReportJSON').disabled=true;$('paperReportCSV').disabled=true;$('paperReportSelect').replaceChildren();const o=document.createElement('option');o.value='';o.textContent='当前实验';$('paperReportSelect').append(o);$('paperReportSelect').value='';$('paperReportId').value='';put('paperReportStatus','选择当前或历史实验生成报告。')}
 function reportSvg(tag,attrs,parent){const el=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));parent.append(el);return el}
 function renderPaperReportChart(){
  const r=researchReport,host=$('paperReportChart'),legend=$('paperReportLegend');host.replaceChildren();legend.replaceChildren();if(!r)return;
- const metric=$('paperReportMetric').value||'alphaYRaw',pts=r.chart.points,modes=r.strategies.map(x=>x.mode),value=x=>x==null?null:metric==='drawdownBps'?(Number.isFinite(x)?x/100:null):typeof x==='string'&&/^-?\d{1,80}$/.test(x)?Number(x)/1e9:null;
+ const qScale=10**(r.decimalsY===6?6:9),metric=$('paperReportMetric').value||'alphaYRaw',pts=r.chart.points,modes=r.strategies.map(x=>x.mode),value=x=>x==null?null:metric==='drawdownBps'?(Number.isFinite(x)?x/100:null):typeof x==='string'&&/^-?\d{1,80}$/.test(x)?Number(x)/qScale:null;
  const all=pts.flatMap(p=>p.rows.map(x=>value(x[metric]))).filter(Number.isFinite);
  if(!all.length){put('paperReportChartNote','没有有效曲线点。');return}
  const lo=Math.min(...all,metric==='alphaYRaw'?0:Infinity),hi=Math.max(...all,metric==='alphaYRaw'?0:-Infinity),span=hi-lo||Math.max(Math.abs(hi)*.01,1e-9),w=840,h=248,left=78,right=18,top=15,bottom=35,x=t=>left+(w-left-right)*(t-r.startAt)/Math.max(1,r.endAt-r.startAt),y=v=>top+(h-top-bottom)*(hi-v)/span;
@@ -179,8 +180,8 @@ function pinPaperComparison(r){
  if(!r)return;
  const key=r.pool+':'+r.id;
  if(!paperComparisons.has(key)&&paperComparisons.size>=4){put('paperCompareStatus','最多四个实验，请先移除一个。');return}
- const {pool,id,startAt,endAt,initialNavYRaw,backendHash,feeBasis,experimentConfig,experimentStatus,elapsedMs,gapMs,observations,strategies,environments,historyVerification}=r;
- paperComparisons.set(key,{pool,id,startAt,endAt,initialNavYRaw,backendHash,feeBasis,experimentConfig,experimentStatus,elapsedMs,gapMs,observations,strategies,environments,historyHead:historyVerification?.headHash??null});
+ const {pool,id,decimalsY,startAt,endAt,initialNavYRaw,backendHash,feeBasis,experimentConfig,experimentStatus,elapsedMs,gapMs,observations,strategies,environments,historyVerification}=r;
+ paperComparisons.set(key,{pool,id,decimalsY:decimalsY??9,startAt,endAt,initialNavYRaw,backendHash,feeBasis,experimentConfig,experimentStatus,elapsedMs,gapMs,observations,strategies,environments,historyHead:historyVerification?.headHash??null});
  renderPaperComparisons();
 }
 function renderPaperComparisons(){
@@ -193,7 +194,7 @@ function renderPaperComparisons(){
   const s=r.strategies.find(x=>x.mode===mode),a=s?.intervalAttribution,v=s?.endpointComparison,known=r.environments.filter(x=>x.regime!=='UNKNOWN').reduce((n,x)=>n+x.observedMs,0),tr=document.createElement('tr');
   const idCell=cell(tr,r.pool.slice(0,8)+'… / '+r.id);idCell.title=r.pool+' / '+r.id+' / '+(r.historyHead??'');
   cell(tr,new Date(r.startAt).toLocaleString()+' → '+new Date(r.endAt).toLocaleString()+' · '+r.experimentStatus);
-  cell(tr,reportSol(r.initialNavYRaw));const cfg=cell(tr,(r.backendHash??'').slice(0,8)+' / '+(r.experimentConfig?.configHash??'未知').slice(0,8)+' / '+r.feeBasis);
+  cell(tr,reportSol(r.initialNavYRaw,r.decimalsY));const cfg=cell(tr,(r.backendHash??'').slice(0,8)+' / '+(r.experimentConfig?.configHash??'未知').slice(0,8)+' / '+r.feeBasis);
   const detail=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');summary.textContent='冻结配置';pre.textContent=JSON.stringify(r.experimentConfig??null,null,2);detail.append(summary,pre);cfg.append(detail);
   cell(tr,v?.eligible?bps(v.netReturnBps):'—');const alpha=cell(tr,v?.eligible?bps(v.alphaBps):'—');alpha.title=v?.reason??'同实验 HODL 配对';
   cell(tr,mode==='adaptive'&&!s?.adaptiveDecisions?'—':bps(a?.alphaBpsPerHour));cell(tr,(a?.intervals??0)+' / '+(a?.missingIntervals??0));cell(tr,reportDuration(known)+' / '+reportDuration(r.gapMs));cell(tr,pct(a?.meanDeployedBps));cell(tr,pct(s?.maxDrawdownBps));

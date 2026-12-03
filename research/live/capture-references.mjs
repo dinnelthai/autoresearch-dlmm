@@ -8,6 +8,7 @@ import {Connection,PublicKey} from '@solana/web3.js';
 import {NATIVE_MINT,getExtensionTypes} from '@solana/spl-token';
 import DLMM from './sdk-runtime.mjs';
 import {PROGRAM,SDK_COMMIT,paperTokenSupported} from './inspect-pool.mjs';
+import {quoteInfo} from './research-contract.mjs';
 import {quoteMath} from './reference-math.mjs';
 const assert=(v,m)=>{if(!v)throw Error(m);};
 const key=v=>new PublicKey(v).toBase58();
@@ -49,7 +50,7 @@ async function main(){
   const dlmm=await DLMM.create(conn,pk,{programId:PROGRAM});
   const x=dlmm.tokenX,y=dlmm.tokenY;
   assert([x,y].every(t=>paperTokenSupported({tokenProgram:t.owner.toBase58(),mintExtensions:getExtensionTypes(t.mint.tlvData),vaultExtensions:[],vaultFrozen:false})),'unsupported token program/extensions');
-  assert(y.publicKey.equals(NATIVE_MINT)&&y.mint.decimals===9&&!x.publicKey.equals(y.publicKey),'unsupported token orientation');
+  const qInfo=quoteInfo(y.publicKey.toBase58());assert(qInfo&&y.mint.decimals===qInfo.decimals&&!x.publicKey.equals(y.publicKey),'unsupported token orientation');
   return dlmm;
  }
  async function bracket(){
@@ -71,7 +72,7 @@ async function main(){
   for(const address of refs){
    try{
     const before=await bracket(),dlmm=await load(address);
-    assert(dlmm.tokenX.publicKey.toBase58()===mint&&dlmm.tokenX.mint.decimals===decimals,'reference mint mismatch');
+    assert(dlmm.tokenX.publicKey.toBase58()===mint&&dlmm.tokenX.mint.decimals===decimals&&dlmm.tokenY.publicKey.equals(target.tokenY.publicKey)&&dlmm.tokenY.mint.decimals===target.tokenY.mint.decimals,'reference mint mismatch');
     const buyArrays=await dlmm.getBinArrayForSwap(false);
     const ask=quote(dlmm,buyArrays,probe,false);
     const sellArrays=await dlmm.getBinArrayForSwap(true);

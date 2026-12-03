@@ -6,6 +6,7 @@ const nonnegative=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
 const addr=v=>typeof v==='string'&&/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v);
 const hash=v=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
 const raw=v=>typeof v==='string'&&/^\d{1,80}$/.test(v);
+const validQuote=(o,d)=>(o==='MEME_X_SOL_Y'&&d===9)||((o==='BASE_X_USDC_Y'||o==='BASE_X_USDT_Y')&&d===6);
 function exactAmount(v,d){if(!raw(v)||!Number.isInteger(d)||d<0||d>18)return '—';let s=BigInt(v).toString().padStart(d+1,'0');if(!d)return s;const fraction=s.slice(-d).replace(/0+$/,'');return s.slice(0,-d)+(fraction?'.'+fraction:'')}
 function approx(v,d){if(!raw(v)||!Number.isInteger(d)||d<0||d>18||BigInt(v)>BigInt(Number.MAX_SAFE_INTEGER))return null;return Number(v)/10**d}
 function checkAccounting(p){
@@ -19,14 +20,14 @@ function checkAccounting(p){
 function validatePosition(r,pool){
  if(!r||r.schemaVersion!==1||r.status!=='POSITION_CALCULATED_UNVERIFIED'||r.pool!==pool||!addr(r.position)||!addr(r.owner)||!Number.isSafeInteger(r.slot)||r.slot<0||!hash(r.rawHash))throw Error('仓位快照身份或状态不符');
  const s=r.snapshot;
- if(!s||s.pool!==pool||s.position!==r.position||s.slot!==r.slot||s.tokenOrientation!=='MEME_X_SOL_Y'||s.tokenExtensions!==false||!Number.isInteger(s.decimalsX)||s.decimalsX<0||s.decimalsX>18||s.decimalsY!==9)throw Error('仓位快照单位不符');
+ if(!s||s.pool!==pool||s.position!==r.position||s.slot!==r.slot||!validQuote(s.tokenOrientation,s.decimalsY)||s.tokenExtensions!==false||!Number.isInteger(s.decimalsX)||s.decimalsX<0||s.decimalsX>18)throw Error('仓位快照单位不符');
  if(!Number.isSafeInteger(r.lowerBinId)||!Number.isSafeInteger(r.upperBinId)||r.upperBinId<r.lowerBinId)throw Error('区间无效');
  for(const k of ['currentPrincipalRaw','pendingFeeRaw','claimedLifetimeRaw'])if(!raw(r[k]?.x)||!raw(r[k]?.y))throw Error('缺少原始整数 '+k);
  checkAccounting(r);return r;
 }
 function validateManagement(r,pool,p){
  const m=r?.managementPreview;
- if(!p||r.schemaVersion!==1||r.pool!==pool||r.status!=='RESEARCH_DIAGNOSTIC_UNVERIFIED'||r.executionReady!==false||r.decisionReady!==false||!m||m.status!=='RESEARCH_MANAGEMENT_PREVIEW_UNVERIFIED'||m.executionReady!==false||m.decisionReady!==false||m.scope!=='EXISTING_POSITION_ONLY'||m.position?.address!==p.position||m.position?.owner!==p.owner||r.market?.slot!==p.slot||r.market?.rawHash!==p.rawHash||r.market?.decimalsX!==p.snapshot.decimalsX||r.market?.decimalsY!==9||!Number.isSafeInteger(r.asOf)||r.asOf<0||!nonnegative(r.referencePriceSolPerMeme)||r.referencePriceSolPerMeme===0)throw Error('管理报告与仓位快照身份、Slot 或哈希不一致');
+ if(!p||r.schemaVersion!==1||r.pool!==pool||r.status!=='RESEARCH_DIAGNOSTIC_UNVERIFIED'||r.executionReady!==false||r.decisionReady!==false||!m||m.status!=='RESEARCH_MANAGEMENT_PREVIEW_UNVERIFIED'||m.executionReady!==false||m.decisionReady!==false||m.scope!=='EXISTING_POSITION_ONLY'||m.position?.address!==p.position||m.position?.owner!==p.owner||r.market?.slot!==p.slot||r.market?.rawHash!==p.rawHash||r.market?.decimalsX!==p.snapshot.decimalsX||r.market?.decimalsY!==p.snapshot.decimalsY||!(r.market?.decimalsY===9||r.market?.decimalsY===6)||!Number.isSafeInteger(r.asOf)||r.asOf<0||!nonnegative(r.referencePriceSolPerMeme)||r.referencePriceSolPerMeme===0)throw Error('管理报告与仓位快照身份、Slot 或哈希不一致');
  if(!Array.isArray(m.candidates)||m.candidates.length>100||!Array.isArray(m.alerts)||!Array.isArray(m.currentRisk?.violations)||!nonnegative(m.currentRisk.stressLoss)||!nonnegative(m.currentRisk.worstRatio))throw Error('管理报告结构不符');
  for(const row of m.candidates){if(!posActions.includes(row?.action?.type)||row.action.acquireSol||typeof row.feasible!=='boolean')throw Error('不支持的管理动作');if(row.feasible&&(!Array.isArray(row.allocation?.bins)||row.allocation.bins.length>1500||!row.allocation.bins.every(b=>Number.isSafeInteger(b.binId)&&nonnegative(b.sol)&&nonnegative(b.meme))||!Number.isFinite(row.score)||!nonnegative(row.postRisk?.stressLoss)||!nonnegative(row.inventoryAfterAction?.x)||!nonnegative(row.inventoryAfterAction?.y)||!nonnegative(row.estimatedOperationCostSol)||!Number.isFinite(row.scenarioEstimates?.pnlSol)))throw Error('可行方案数值无效')}
  if(m.selected&&(!m.selected.feasible||!m.candidates.some(x=>JSON.stringify(x)===JSON.stringify(m.selected))))throw Error('选中动作不属于候选');

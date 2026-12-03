@@ -24,6 +24,7 @@ async function archivedHolderBaseline(m){
 }
 async function holderObservation(body,pinned=null){
  const scope=validateScope(body?.pool),m=pinned??currentMarket(await loadState(scope),scope,Date.now(),maxAgeMs),key=scope+':'+m.mintX,now=Date.now(),old=holderCache.get(key);assert(m.pool===scope,'HOLDER_PINNED_SCOPE');
+ assert(m.mintX!=='So11111111111111111111111111111111111111112','HOLDER_NATIVE_MINT_NOT_APPLICABLE');
  if(old&&now-old.public.receivedAt<60000)return old.public;
  if(now-(holderAttempts.get(key)??-Infinity)<60000)throw Error('HOLDER_RETRY_COOLDOWN');holderAttempts.set(key,now);
  const base=join(DATA,'raw');await mkdir(base,{recursive:true,mode:0o700});const dir=await mkdtemp(join(base,'holder-'));

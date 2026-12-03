@@ -1,7 +1,7 @@
 // T12 local terminal contract. Read-only, no SDK signing or execution.
 import {config as engineConfig} from '../engine/numeric.mjs';
 import {extractMarket} from './engine-input.mjs';
-import {assert,poolAddress,finite,hash,sameSnapshot} from './research-contract.mjs';
+import {assert,poolAddress,finite,hash,sameSnapshot,validQuoteDecimals,validQuoteOrientation} from './research-contract.mjs';
 export {poolAddress} from './research-contract.mjs';
 const allocationBounds=Object.freeze({maxInventoryRatio:[0,1],maxInventoryTokens:[0],minSolReserve:[0],maxLossSol:[0],stressDrop:[0,1],maxBinShare:[Number.MIN_VALUE,1],operationCostSol:[0],feeBps:[0,9999],protocolShare:[0,1],slippageBps:[0,9999]});
 function parseRiskConfig(input,bounds){const result={};for(const [k,[lo,hi]] of Object.entries(bounds)){const v=input?.[k];assert(finite(v,lo,hi),'INVALID_RISK_'+k);result[k]=v}return result}
@@ -49,9 +49,9 @@ export function positionCapture(state,m,address,now,maxAgeMs){
  assert(stream?.status==='CAPTURED_UNVERIFIED'&&p?.status==='POSITION_CALCULATED_UNVERIFIED'&&p.position===address&&p.pool===state.pool,'POSITION_CAPTURE_UNAVAILABLE');
  assert(Number.isSafeInteger(stream.receivedAt)&&stream.receivedAt<=now&&now-stream.receivedAt<maxAgeMs,'POSITION_CAPTURE_STALE');
  const snap=p.snapshot;
- assert(poolAddress(p.owner)&&Number.isSafeInteger(p.slot)&&hash(p.rawHash)&&snap?.position===address&&snap.pool===state.pool&&snap.slot===p.slot&&snap.tokenOrientation==='MEME_X_SOL_Y'&&snap.tokenExtensions===false&&Number.isInteger(snap.decimalsX)&&snap.decimalsX>=0&&snap.decimalsX<=18&&snap.decimalsY===9,'POSITION_IDENTITY_MISMATCH');
+ assert(poolAddress(p.owner)&&Number.isSafeInteger(p.slot)&&hash(p.rawHash)&&snap?.position===address&&snap.pool===state.pool&&snap.slot===p.slot&&validQuoteOrientation(snap.tokenOrientation,snap.decimalsY)&&snap.tokenExtensions===false&&Number.isInteger(snap.decimalsX)&&snap.decimalsX>=0&&snap.decimalsX<=18,'POSITION_IDENTITY_MISMATCH');
  assert(Number.isSafeInteger(p.lowerBinId)&&Number.isSafeInteger(p.upperBinId)&&p.lowerBinId<=p.upperBinId,'POSITION_RANGE_INVALID');
- const common=sameSnapshot(p,m)&&snap.decimalsX===m.decimalsX&&snap.binStep===String(m.binStep)&&stream.evidence.commonMarketCapture===true;
+ const common=sameSnapshot(p,m)&&snap.decimalsX===m.decimalsX&&snap.decimalsY===m.decimalsY&&snap.binStep===String(m.binStep)&&stream.evidence.commonMarketCapture===true;
  const rangeState=common?(m.activeId<p.lowerBinId?'BELOW_RANGE':m.activeId>p.upperBinId?'ABOVE_RANGE':'IN_RANGE'):'UNKNOWN';
  return {report:p,commonMarketCapture:common,rangeState,expiresAt:stream.receivedAt+maxAgeMs};
 }
@@ -69,7 +69,7 @@ export function managementRequest(policy,m,p){
 export function marketDisplay(m,limit=1500){
  assert(Number.isInteger(limit)&&limit>0&&limit<=1500,'INVALID_DISPLAY_LIMIT');
  const raw=(v,bits)=>typeof v==='string'&&/^\d{1,39}$/.test(v)&&BigInt(v)<(1n<<BigInt(bits));
- assert(Number.isInteger(m.decimalsX)&&m.decimalsX>=0&&m.decimalsX<=18&&m.decimalsY===9&&Number.isInteger(m.activeId)&&Array.isArray(m.bins),'INVALID_DISPLAY_MARKET');
+ assert(Number.isInteger(m.decimalsX)&&m.decimalsX>=0&&m.decimalsX<=18&&validQuoteDecimals(m.decimalsY)&&Number.isInteger(m.activeId)&&Array.isArray(m.bins),'INVALID_DISPLAY_MARKET');
  let x=0n,y=0n;
  const bins=m.bins.map(b=>{
   assert(Number.isInteger(b.binId)&&raw(b.amountXRaw,64)&&raw(b.amountYRaw,64)&&raw(b.priceQ64Raw,128),'INVALID_DISPLAY_BIN');

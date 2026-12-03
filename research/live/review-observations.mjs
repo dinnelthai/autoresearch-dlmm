@@ -2,7 +2,7 @@
 import {Engine} from '../engine.mjs';
 import {checkTime} from './engine-input.mjs';
 import {distinctReferenceArtifacts} from './quote-evidence.mjs';
-import {assert,hash,finite} from './research-contract.mjs';
+import {assert,hash,finite,validQuoteDecimals} from './research-contract.mjs';
 import {boundedSwapObservation} from './research-input-status.mjs';
 import {featureProjection} from './market-features.mjs';
 import {quoteMath} from './reference-math.mjs';
@@ -59,7 +59,8 @@ export function meteoraReferenceInputs({m,reference,now,maxAgeMs=120000}){
   assert(v.venue==='METEORA_DLMM'&&v.pool!==m.pool&&typeof v.pool==='string'&&v.status==='QUOTES_CAPTURED_UNVERIFIED'&&Number.isFinite(observed)&&Number.isFinite(available)&&observed<=available&&available<=completed&&now-observed<=maxAgeMs&&Number.isSafeInteger(v.before?.slot)&&Number.isSafeInteger(v.after?.slot)&&v.before.slot<=v.after.slot,'METEORA_REFERENCE_STALE_OR_INVALID');
   const math=quoteMath(v.bid,v.ask,v.samples,r.maxDiscountBps);
   assert(JSON.stringify(math.midRawRatio)===JSON.stringify(v.midRawRatio)&&JSON.stringify(math.bestTestedExit)===JSON.stringify(v.bestTestedExit),'METEORA_REFERENCE_QUOTE_MISMATCH');
-  const price=Number(math.midRawRatio.numerator)/Number(math.midRawRatio.denominator)*10**(m.decimalsX-9),depth=Number(math.bestTestedExit?.minOutRaw)/1e9;
+  const ydec=validQuoteDecimals(m.decimalsY)?m.decimalsY:9,scaleY=10**ydec;
+  const price=Number(math.midRawRatio.numerator)/Number(math.midRawRatio.denominator)*10**(m.decimalsX-ydec),depth=Number(math.bestTestedExit?.minOutRaw)/scaleY;
   assert(finite(price,Number.MIN_VALUE)&&finite(depth,Number.MIN_VALUE),'METEORA_REFERENCE_DEPTH_UNAVAILABLE');
   return {pool:v.pool,price,depth,observedAt:Math.floor(observed/1000),availableAt:Math.floor(available/1000)};
  });
@@ -70,11 +71,11 @@ export function meteoraReferenceInputs({m,reference,now,maxAgeMs=120000}){
 // in contiguous sell-side bins within a declared 2% price band. This is a
 // gross observed depth proxy, not a swap quote or guaranteed executable capacity.
 export function targetPoolReference(m,now,maxAgeMs=120000){
- assert(Number.isSafeInteger(m.receivedAt)&&m.receivedAt<=now&&now-m.receivedAt<=maxAgeMs&&Number.isInteger(m.activeId)&&m.decimalsY===9&&Number.isInteger(m.decimalsX)&&Array.isArray(m.bins)&&hash(m.rawHash),'PAPER_TARGET_CAPTURE_INVALID');
- const map=new Map(m.bins.map(b=>[b.binId,b])),active=map.get(m.activeId);
+ assert(Number.isSafeInteger(m.receivedAt)&&m.receivedAt<=now&&now-m.receivedAt<=maxAgeMs&&Number.isInteger(m.activeId)&&validQuoteDecimals(m.decimalsY)&&Number.isInteger(m.decimalsX)&&Array.isArray(m.bins)&&hash(m.rawHash),'PAPER_TARGET_CAPTURE_INVALID');
+ const map=new Map(m.bins.map(b=>[b.binId,b])),active=map.get(m.activeId),scaleY=10**m.decimalsY;
  const positive=v=>typeof v==='string'&&/^[1-9]\d{0,38}$/.test(v);
  assert(positive(active?.priceQ64Raw),'PAPER_TARGET_PRICE_UNAVAILABLE');
- const q=BigInt(active.priceQ64Raw),price=Number(q)/2**64*10**(m.decimalsX-9);
+ const q=BigInt(active.priceQ64Raw),price=Number(q)/2**64*10**(m.decimalsX-m.decimalsY);
  let depth=0n;
  for(let id=m.activeId;map.has(id);id--){
   const b=map.get(id);
@@ -82,10 +83,10 @@ export function targetPoolReference(m,now,maxAgeMs=120000){
   assert(typeof b.amountYRaw==='string'&&/^\d{1,20}$/.test(b.amountYRaw),'PAPER_TARGET_DEPTH_INVALID');
   depth+=BigInt(b.amountYRaw);
  }
- assert(finite(price,Number.MIN_VALUE)&&finite(Number(depth)/1e9,0),'PAPER_TARGET_NUMERIC_DOMAIN');
- const actX=/^\d{1,20}$/.test(active?.amountXRaw??'')?Number(active.amountXRaw)/10**m.decimalsX:0,actY=/^\d{1,20}$/.test(active?.amountYRaw??'')?Number(active.amountYRaw)/1e9:0,actTot=actX*price+actY;
+ assert(finite(price,Number.MIN_VALUE)&&finite(Number(depth)/scaleY,0),'PAPER_TARGET_NUMERIC_DOMAIN');
+ const actX=/^\d{1,20}$/.test(active?.amountXRaw??'')?Number(active.amountXRaw)/10**m.decimalsX:0,actY=/^\d{1,20}$/.test(active?.amountYRaw??'')?Number(active.amountYRaw)/scaleY:0,actTot=actX*price+actY;
  const activeBinRatio=actTot>0&&Number.isFinite(actY/actTot)?actY/actTot:null;
- return {pool:m.pool,price,depth:Number(depth)/1e9,activeBinRatio,basis:'TARGET_BIN_SNAPSHOT',depthBasis:'OBSERVED_CONTIGUOUS_SOL_WITHIN_200_BPS_GROSS',observedAt:Math.floor(m.receivedAt/1000),availableAt:Math.floor(m.receivedAt/1000)};
+ return {pool:m.pool,price,depth:Number(depth)/scaleY,activeBinRatio,basis:'TARGET_BIN_SNAPSHOT',depthBasis:'OBSERVED_CONTIGUOUS_SOL_WITHIN_200_BPS_GROSS',observedAt:Math.floor(m.receivedAt/1000),availableAt:Math.floor(m.receivedAt/1000)};
 }
 // Causal 30s rolling swap markout proxy for TOXIC_BID / TOXIC_ASK detection in live Paper mode.
 export function causalSwapProxyMarkout(history,m,currentPrice,now,maxAgeMs=120000,{markoutSeconds=30,rollingSeconds=240}={}){
@@ -96,7 +97,7 @@ export function causalSwapProxyMarkout(history,m,currentPrice,now,maxAgeMs=12000
  if(d.transactions.some(t=>typeof t?.signature!=='string'||!Number.isSafeInteger(t.slot)||t.slot<0))return null;
  const txs=new Map(d.transactions.map(t=>[t.signature,t]));if(txs.size!==d.transactions.length)return null;
  const positiveAmt=v=>typeof v==='string'&&/^[1-9]\d{0,19}$/.test(v)&&BigInt(v)<(1n<<64n);
- const ids=new Set(),bidMarks=[],askMarks=[],tNow=Math.floor(now/1000),maxMarkAge=Math.ceil(maxAgeMs/1000),scaleX=10**m.decimalsX;
+ const ids=new Set(),bidMarks=[],askMarks=[],tNow=Math.floor(now/1000),maxMarkAge=Math.ceil(maxAgeMs/1000),scaleX=10**m.decimalsX,scaleY=10**(validQuoteDecimals(m.decimalsY)?m.decimalsY:9);
  for(const e of d.events){
   const tx=txs.get(e.signature);
   if(e.pool!==m.pool||typeof e.id!=='string'||ids.has(e.id)||!tx||tx.success!==true||tx.slot!==e.slot||tx.blockTime!==e.blockTime||!Number.isSafeInteger(e.blockTime)||e.blockTime<=0||e.blockTime>tNow||typeof e.amountInRaw!=='string'||!/^\d{1,20}$/.test(e.amountInRaw)||typeof e.amountOutRaw!=='string'||!/^\d{1,20}$/.test(e.amountOutRaw))return null;
@@ -106,10 +107,10 @@ export function causalSwapProxyMarkout(history,m,currentPrice,now,maxAgeMs=12000
   const due=e.blockTime+markoutSeconds;
   if(due>tNow||tNow-due>maxMarkAge||e.blockTime<tNow-rollingSeconds)continue;
   if(e.direction==='X_TO_Y'){
-   const xAmt=Number(e.amountInRaw)/scaleX,yAmt=Number(e.amountOutRaw)/1e9;
+   const xAmt=Number(e.amountInRaw)/scaleX,yAmt=Number(e.amountOutRaw)/scaleY;
    if(xAmt>0&&yAmt>0&&Number.isFinite(yAmt/xAmt))bidMarks.push((currentPrice-yAmt/xAmt)/(yAmt/xAmt)*10000);
   }else{
-   const yAmt=Number(e.amountInRaw)/1e9,xAmt=Number(e.amountOutRaw)/scaleX;
+   const yAmt=Number(e.amountInRaw)/scaleY,xAmt=Number(e.amountOutRaw)/scaleX;
    if(xAmt>0&&yAmt>0&&Number.isFinite(yAmt/xAmt))askMarks.push((yAmt/xAmt-currentPrice)/(yAmt/xAmt)*10000);
   }
  }
@@ -126,7 +127,7 @@ export function collectedPaperObservation({m,reference,external,holder,history,n
  assert(external?.marketSlot===m.slot&&external.marketRawHash===m.rawHash&&external.pool===m.pool&&external.mintX===m.mintX&&external.mintY===m.mintY&&external.expiresAt>=now&&hash(external.evidenceHash)&&external.rawEvidenceCheck?.scope==='RAW_QUOTE_RECHECK_ONLY','PAPER_REFERENCE_QUOTES_UNAVAILABLE');
  refs=external.rawEvidenceCheck.venues.map(v=>{
   const q=external[v.venue],records=external.evidence.filter(e=>e.file===(v.venue==='orca'?'orca-':'')+'ask.json'||e.file===(v.venue==='orca'?'orca-':'')+'bid-0.json');
-  const depth=Number(v.bestTestedExit?.minOutRaw)/1e9,observedAt=Math.floor(Math.min(...records.map(r=>r.receivedAt))/1000);
+  const depth=Number(v.bestTestedExit?.minOutRaw)/(10**m.decimalsY),observedAt=Math.floor(Math.min(...records.map(r=>r.receivedAt))/1000);
   assert(q?.pool===v.pool&&records.length===2&&records.every(r=>hash(r.sha256))&&finite(v.midSolPerMeme,Number.MIN_VALUE)&&finite(depth,Number.MIN_VALUE)&&Number.isSafeInteger(observedAt),'PAPER_REFERENCE_DEPTH_UNAVAILABLE');
   return {pool:v.pool,price:v.midSolPerMeme,depth,observedAt,availableAt:Math.floor(external.fetchedAt/1000)};
  });
@@ -137,7 +138,7 @@ export function collectedPaperObservation({m,reference,external,holder,history,n
  const t=Math.floor(now/1000),maxWinSec=Math.ceil(maxAgeMs/1000);
  const boundedSpanSec=flow&&flow.eventCount===flow.sourceEventCount&&flow.sourceEventCount>=2&&flow.historyCoverage!=='COMPLETE_OBSERVED_WINDOW'?Math.max(15,Math.min(maxWinSec,Math.max(t,flow.lastEventTime)-flow.firstEventTime+1)):maxWinSec;
  const proxyMarkout=causalSwapProxyMarkout(history,m,targetReference.price,now,maxAgeMs);
- return {basis:PAPER_OBSERVATION_BASIS,slot:m.slot,marketRawHash:m.rawHash,receivedAt:now,evidence:{reference:referenceEvidence,holder:h?.evidenceHash??null,history:flow?.capture??null,flowSample:flow?{...flow,coverageVerified:false}:null},event:{type:'MARKET',id:'collected:'+m.rawHash,t,pool:m.pool,references:refs,targetReference,paperTargetMode:true,tokenSafe:Array.isArray(h?.safety?.flags)?h.safety.flags.length===0&&h.safety.mintAuthorityRevoked===true&&h.safety.freezeAuthorityRevoked===true:null,holderShare:h?.distribution?.supplyConserved?h.distribution.topShare:null,holderOutflow:h?.cohort?.netDecreaseShare??null,buyImbalance:gross>0n?Number((buy-sell)*1000000n/gross)/1000000:null,flowSol:gross>0n?Number(gross)/1e9:null,flowWindowSeconds:gross>0n?boundedSpanSec:null,proxyMarkout,exitDepth:targetReference.depth,activeBinRatio:targetReference.activeBinRatio??null}};
+ return {basis:PAPER_OBSERVATION_BASIS,slot:m.slot,marketRawHash:m.rawHash,receivedAt:now,evidence:{reference:referenceEvidence,holder:h?.evidenceHash??null,history:flow?.capture??null,flowSample:flow?{...flow,coverageVerified:false}:null},event:{type:'MARKET',id:'collected:'+m.rawHash,t,pool:m.pool,references:refs,targetReference,paperTargetMode:true,tokenSafe:Array.isArray(h?.safety?.flags)?h.safety.flags.length===0&&h.safety.mintAuthorityRevoked===true&&h.safety.freezeAuthorityRevoked===true:null,holderShare:h?.distribution?.supplyConserved?h.distribution.topShare:null,holderOutflow:h?.cohort?.netDecreaseShare??null,buyImbalance:gross>0n?Number((buy-sell)*1000000n/gross)/1000000:null,flowSol:gross>0n?Number(gross)/(10**m.decimalsY):null,flowWindowSeconds:gross>0n?boundedSpanSec:null,proxyMarkout,exitDepth:targetReference.depth,activeBinRatio:targetReference.activeBinRatio??null}};
 }
 // Build a current pool observation every accounting tick, independently of enrichment RPC.
 export function paperTickObservation(m,asOfMs,enrichment,maxAgeMs=120000){

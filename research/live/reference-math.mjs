@@ -19,7 +19,10 @@ function quoteMath(bid,ask,ladder,maxDiscountBps){
 export {quoteMath};
 
  // Price is raw lamports per raw token, Q64. Probe economic notionals instead of token counts.
-export function referenceProbeSizes(m,{probeSolRaw='10000000',referenceDepthSolRaw='3000000000',sellRaw}={}){
+export function referenceProbeSizes(m,{probeSolRaw,referenceDepthSolRaw,sellRaw}={}){
+ const is6=m?.decimalsY===6;
+ probeSolRaw??=is6?'1000000':'10000000';
+ referenceDepthSolRaw??=is6?'300000000':'3000000000';
  const pos=v=>typeof v==='string'&&/^[1-9]\d{0,19}$/.test(v)&&BigInt(v)<1n<<64n;
  if(!pos(probeSolRaw)||!pos(referenceDepthSolRaw))throw Error('REFERENCE_PROBE_CONFIG');
  if(Array.isArray(sellRaw)&&sellRaw.length){if(sellRaw.length>4||!sellRaw.every((v,i)=>pos(v)&&(!i||BigInt(v)>BigInt(sellRaw[i-1]))))throw Error('REFERENCE_PROBE_CONFIG');return {buyRaw:probeSolRaw,sellRaw}}

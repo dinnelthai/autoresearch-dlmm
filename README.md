@@ -59,7 +59,8 @@ Existing optimizer and `paper-next` commands are retained for future research bu
 | `research/live/` | Raw captures, market/feature normalization, observed-share Paper, local terminal |
 | `a100_research/` | Exact Python parity port, real-snapshot warehouse, Colab A100 GPU screening and OOS verification |
 | `docs/` | Current runbooks, mathematical specifications and acceptance evidence |
-| Root Python scripts | Separate historical candle exploration and LP benchmark collection |
+| `legacy_v0/` | Archived v0 OHLCV candle exploration and LP benchmark prototype |
+| `scripts/` | Config initialization (`init-live-configs.sh`) and one-command live health check (`status-live.sh`) |
 
 ## Legacy Python research
 
@@ -68,11 +69,11 @@ The Python pipeline is intentionally separate: OHLCV candles cannot reconstruct 
 ```sh
 uv sync
 cp .env.example .env
-uv run prepare.py --horizon swing
-uv run backtest.py --horizon swing --eval-mode rolling --split both
+uv run python legacy_v0/prepare.py --horizon swing
+uv run python legacy_v0/backtest.py --horizon swing --eval-mode rolling --split both
 ```
 
-Use the same pool and horizon across legacy research commands. The optional legacy automatic loop is deferred. The old agent loop repeatedly uses validation for development and cannot establish unbiased out-of-sample performance. See [program.md](program.md) and the [full historical Python guide](https://github.com/dinnelthai/autoresearch-dlmm/blob/d35b9301a38d0fee9bb3cf545c367149dac6a069/README.md) for every flag, horizon preset, benchmark description and original project structure. Neither Python nor its dependencies are required for the primary JS Paper workflow.
+Use the same pool and horizon across legacy research commands. The optional legacy automatic loop is deferred. The old agent loop repeatedly uses validation for development and cannot establish unbiased out-of-sample performance. See [legacy_v0/program.md](legacy_v0/program.md) and the [full historical Python guide](https://github.com/dinnelthai/autoresearch-dlmm/blob/d35b9301a38d0fee9bb3cf545c367149dac6a069/README.md) for every flag, horizon preset, benchmark description and original project structure. Neither Python nor its dependencies are required for the primary JS Paper workflow.
 
 ## Validation
 

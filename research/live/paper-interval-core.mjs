@@ -1,5 +1,5 @@
 // Narrow observational interval reconciliation. Never a complete event stream or protocol replay.
-import {assert,hash,poolAddress} from './research-contract.mjs';
+import {assert,hash,poolAddress,validQuoteOrientation} from './research-contract.mjs';
 import {classifySwapCandidate} from './paper-event-core.mjs';
 import {feeEventDiagnostic} from './paper-fee-core.mjs';
 const raw=(v,bits=128)=>{assert(typeof v==='string'&&/^\d{1,39}$/.test(v)&&BigInt(v)<(1n<<BigInt(bits)),'PAPER_RAW_INTEGER_INVALID');return BigInt(v)};
@@ -20,7 +20,7 @@ export function reconcileInterval({before,after,history,manifest}){
  try{
   assert(poolAddress(pool)&&Number.isSafeInteger(lo)&&lo>=0&&Number.isSafeInteger(hi)&&hi>lo,'PAPER_INTERVAL_SCOPE');
   const a=before.identity,b=after.identity;
-  for(const x of [before,after]){const i=x.identity,r=x.bins;assert(i.status==='IDENTITY_CHECKED_UNVERIFIED'&&i.orientation==='MEME_X_SOL_Y'&&hash(i.rawHash)&&r.rawHash===i.rawHash&&r.slot===i.slot&&r.pool===pool&&r.mintX===i.mintX&&r.mintY===i.mintY&&r.binStep===i.binStep&&r.activeId===i.activeId&&r.idlBlob===i.idlBlob&&r.sdkCommit===i.sdkCommit,'PAPER_SNAPSHOT_IDENTITY')}
+  for(const x of [before,after]){const i=x.identity,r=x.bins;assert(i.status==='IDENTITY_CHECKED_UNVERIFIED'&&validQuoteOrientation(i.orientation,i.sides?.[1]?.decimals)&&hash(i.rawHash)&&r.rawHash===i.rawHash&&r.slot===i.slot&&r.pool===pool&&r.mintX===i.mintX&&r.mintY===i.mintY&&r.binStep===i.binStep&&r.activeId===i.activeId&&r.idlBlob===i.idlBlob&&r.sdkCommit===i.sdkCommit,'PAPER_SNAPSHOT_IDENTITY')}
   assert(['pool','mintX','mintY','vaultX','vaultY','binStep','idlBlob','sdkCommit'].every(k=>a[k]===b[k])&&a.sides?.length===2&&b.sides?.length===2&&a.sides.every((x,i)=>x.mint===b.sides[i].mint&&x.vault===b.sides[i].vault&&x.decimals===b.sides[i].decimals),'PAPER_SNAPSHOT_SCOPE_CHANGED');
   const A=bins(before.bins),B=bins(after.bins);assert(A.size===B.size&&[...A.keys()].every(id=>B.has(id)),'PAPER_BIN_SET_CHANGED');
   for(const [id,x] of A){

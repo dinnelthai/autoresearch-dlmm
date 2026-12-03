@@ -1,28 +1,38 @@
-# `a100_research`: Google Drive → A100 数学模型可行性与诊断套件
+# `a100_research`: 本地实盘 / Google Drive → A100 数学模型可行性与诊断套件
 
-完全解耦本地采集机器：直接从 **Google Drive** 消费 `meteora-data-collector` 输出的每日冻结 Parquet 数据仓库（`catalog.json` + 6 张 Zstd Parquet 表 + `manifest.json`），在 A100 上完成：
+支持双数据源输入：既可直接从 **Google Drive** 消费 `meteora-data-collector` 输出的每日冻结 Parquet 数据仓库，也可通过内置 `export-live` 桥接器将本地 `./start.sh` 积累的 `data/raw` 与 `data/live` 观测快照一键无损导出为同规格 Parquet 数据集（`catalog.json` + 6 张 Zstd Parquet 表 + `manifest.json`），在 A100 上完成：
 
 1. **严格校验与因果构建**：SHA256 + Arrow Schema 校验、本地 NVMe 缓存（避免 Drive FUSE 拖慢）、`poolIntervals` 断档隔离、因果滚动成交窗口与严格时间切分（Train / Validation / Frozen Test + Purge）。
-2. **A100 GPU 批量参数筛选 + 整数账本精确复核**：在 GPU（`torch.float64` CUDA）上并行筛选数百组策略/状态参数，再对 Incumbent 与 Top-K 候选使用与本地 JS Paper 同口径的 **128-bit 整数 Q64 份额与手续费账本** 在样本外做精确复核。
+2. **A100 GPU 批量参数筛选 + 整数账本精确复核**：在 GPU（`torch.float64` CUDA）上并行筛选数百组策略/状态参数，再对 Incumbent 与 Top-K 候选使用与本地 JS Paper 同口径的 **128-bit 整数 Q64 份额与手续费账本** 在样本外做精确复核，并通过 Validation 门禁后才单次评估 Frozen Test。
 3. **事后上界（Oracle）与 O01–O07 算法消融**：自动计算池子理论经济上限，定位是**参数适配可行**、**算法结构瓶颈（O01–O07）**还是**池子本身不具备经济性**。
 
 ---
 
 ## 一、运行方式
 
+### 方式 0：本地 `./start.sh` 启动前预检与快照导出上云（新增闭环）
+```bash
+# 1. 启动前只读环境体检（自动隐去 RPC 密钥，检查 Node 22、SDK、IDL 与配置文件）
+uv run python -m a100_research.cli preflight-live
+
+# 2. 将本地 ./start.sh 积累的 data/raw 与 data/live 快照增量导出为 A100 Parquet 数据仓
+uv run python -m a100_research.cli export-live \
+  --output-dir ~/Library/CloudStorage/GoogleDrive-*/My\ Drive/MeteoraResearch/datasets/study-local-live
+```
+
 ### 方式 A：Google Colab A100（推荐）
 直接打开 [`colab_a100_runner.ipynb`](colab_a100_runner.ipynb)，挂载 Google Drive 后按顺序执行即可。结果会自动回写到 Drive 下的 `MeteoraResearch/a100_reports/run-.../`。
 
-### 方式 B：独立 A100 云主机 CLI
-先用 `rclone` 同步 Drive 数据集到云主机本地目录，然后执行：
+### 方式 B：独立 A100 云主机 / 本地 CLI
+先用 `rclone` 同步 Drive 数据集（或直接使用 `export-live` 产出的本地目录），然后执行：
 
 ```bash
 # 1. 扫描可用的 Study
-python3 -m a100_research.cli inspect --drive-root /data/MeteoraResearch
+uv run python -m a100_research.cli inspect --drive-root /data/MeteoraResearch
 
-# 2. 运行完整评估（自动启用 CUDA / A100）
-python3 -m a100_research.cli run \
-  --study-root /data/MeteoraResearch/datasets/study-xxx \
+# 2. 运行完整评估（自动启用 CUDA / A100，本地无 GPU 时自动回退 CPU）
+uv run python -m a100_research.cli run \
+  --study-root /data/MeteoraResearch/datasets/study-local-live \
   --output-dir /data/a100_reports \
   --cache-dir /tmp/dlmm_cache \
   --device auto \

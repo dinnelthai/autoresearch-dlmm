@@ -18,3 +18,11 @@ export function blockAnalysis(report,reason){
  report.gaps.push(reason);
  return report;
 }
+export const QUOTE_MINTS=Object.freeze({
+ So11111111111111111111111111111111111111112:Object.freeze({symbol:'SOL',decimals:9,orientation:'MEME_X_SOL_Y'}),
+ EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v:Object.freeze({symbol:'USDC',decimals:6,orientation:'BASE_X_USDC_Y'}),
+ Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB:Object.freeze({symbol:'USDT',decimals:6,orientation:'BASE_X_USDT_Y'})
+});
+export const validQuoteDecimals=d=>d===9||d===6;
+export const validQuoteOrientation=(o,d)=>(o==='MEME_X_SOL_Y'&&d===9)||((o==='BASE_X_USDC_Y'||o==='BASE_X_USDT_Y')&&d===6);
+export const quoteInfo=mintY=>QUOTE_MINTS[mintY]??null;

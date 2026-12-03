@@ -1,4 +1,4 @@
-"""Command-line entry point for Google Drive -> A100 DLMM feasibility pipeline."""
+"""Command-line entry point for Google Drive / Local Live -> A100 DLMM feasibility pipeline."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 
 from .diagnostics import classify_feasibility_verdict, run_ablation_diagnostics
 from .gpu_sweep import run_gpu_sweep
+from .live_bridge import export_live_to_warehouse, preflight_live_environment
 from .reporting import RunLogger, write_run_artifacts
 from .synthetic import generate_synthetic_study
 from .warehouse import discover_studies, load_catalog, load_pool_dataset, split_chronological
@@ -129,11 +130,24 @@ def run_pipeline(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="a100_research.cli", description="Google Drive -> A100 DLMM Feasibility Runner")
+    parser = argparse.ArgumentParser(prog="a100_research.cli", description="Google Drive / Local Live -> A100 DLMM Feasibility Runner")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Discover study datasets under Google Drive root")
     p_ins.add_argument("--drive-root", required=True)
+
+    p_pre = sub.add_parser("preflight-live", help="Check local ./start.sh & RPC/SDK/config readiness without exposing secrets")
+    p_pre.add_argument("--repo-root", default=".")
+    p_pre.add_argument("--live-config", default=None)
+    p_pre.add_argument("--terminal-config", default=None)
+
+    p_exp = sub.add_parser("export-live", help="Export local data/raw & data/live captures into an A100 Parquet study")
+    p_exp.add_argument("--repo-root", default=".")
+    p_exp.add_argument("--data-dir", default=None)
+    p_exp.add_argument("--output-dir", required=True)
+    p_exp.add_argument("--pool", default=None)
+    p_exp.add_argument("--study-name", default=None)
+    p_exp.add_argument("--idl", default=None)
 
     p_syn = sub.add_parser("generate-synthetic", help="Create a contract-exact synthetic Drive dataset")
     p_syn.add_argument("--output-dir", required=True)
@@ -160,6 +174,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "inspect":
         studies = discover_studies(Path(args.drive_root))
         print(json.dumps({"driveRoot": args.drive_root, "studies": studies}, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "preflight-live":
+        res = preflight_live_environment(
+            repo_root=Path(args.repo_root),
+            live_config_path=Path(args.live_config) if args.live_config else None,
+            terminal_config_path=Path(args.terminal_config) if args.terminal_config else None,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["readyForStartSh"] else 1
+    if args.cmd == "export-live":
+        res = export_live_to_warehouse(
+            repo_root=Path(args.repo_root),
+            output_dir=Path(args.output_dir),
+            data_dir=Path(args.data_dir) if args.data_dir else None,
+            pool_filter=args.pool,
+            study_name=args.study_name,
+            idl_path=Path(args.idl) if args.idl else None,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "generate-synthetic":
         sdir = generate_synthetic_study(

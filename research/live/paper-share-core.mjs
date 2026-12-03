@@ -3,7 +3,7 @@ import {IntegerKernel as K} from '../integer.mjs';
 import {weights} from '../engine/liquidity.mjs';
 import {allocationDiagnostic,scaledFloat} from './allocation-diagnostic.mjs';
 import {snapshotRows,estimateFeeGrowth} from './paper-fee-core.mjs';
-import {assert,hash,errorCode} from './research-contract.mjs';
+import {assert,hash,errorCode,validQuoteOrientation} from './research-contract.mjs';
 const raw=(v,bits=128)=>{assert(typeof v==='string'&&/^\d{1,39}$/.test(v)&&BigInt(v)<(1n<<BigInt(bits)),'PAPER_SHARE_RAW_INVALID');return BigInt(v)};
 const orders=['openOrderAmountRaw','totalProcessingOrderAmountRaw','processedOrderRemainingAmountRaw'];
 const modes=['NO_LP','spot','curve','bid_ask','hybrid','asymmetric','hybrid_grid'];
@@ -28,7 +28,7 @@ export function assertProjectedShareLimit(rows,maxBinShare){
 }
 // Shared fixed/adaptive allocation mapping and principal marking.
 export function mapAllocation({mode,row,identity:i,map,budget}){
- const d=allocationDiagnostic({row,market:{activeId:i.activeId,decimalsX:i.sides[0].decimals,decimalsY:9,bins:[...map.values()]},budget});
+ const d=allocationDiagnostic({row,market:{activeId:i.activeId,decimalsX:i.sides[0].decimals,decimalsY:i.sides[1].decimals,bins:[...map.values()]},budget});
  assert(d.status==='INTEGER_DIAGNOSTIC_ONLY',d.reason??'INTEGER_MAPPING_UNAVAILABLE');
  assert(d.rows.length<=256&&d.zeroRows===0,'PAPER_SHARE_DUST_OR_RANGE');
  const rows=d.rows.map(v=>proportionalShare(map.get(v.binId),v,i.activeId));assertProjectedShareLimit(rows,budget.maxBinShare??.1);
@@ -43,16 +43,16 @@ export function principalForShares(map,rows){
 }
 // Fixed comparison controls: observed one-sided bins only, no reference/flow forecast.
 export function fixedPaperReport({snapshot,budget}){
- const {identity:i,map}=snapshotRows(snapshot),decimalsX=i.sides[0].decimals;
+ const {identity:i,map}=snapshotRows(snapshot),decimalsX=i.sides[0].decimals,decimalsY=i.sides[1].decimals;
  const base={family:'NO_LP',action:{type:'NO_LP'},feasible:true},families=[{family:'NO_LP',best:base}];
- const availableY=Math.max(0,Number(budget.solRaw)/1e9-budget.minSolReserve-budget.operationCostSol);
+ const availableY=Math.max(0,Number(budget.solRaw)/10**decimalsY-budget.minSolReserve-budget.operationCostSol);
  const availableX=Number(budget.memeRaw)/10**decimalsX;
  const cap=budget.maxBinShare;assertProjectedShareLimit([],cap);
  for(const family of modes.slice(1)){
   const shape=['asymmetric','hybrid_grid'].includes(family)?'hybrid':family;
   const alpha=family==='hybrid_grid'?.75:.5;
   const bins=[];
-  for(const [side,amount,decimals] of [['X',availableX,decimalsX],['Y',availableY,9]]){
+  for(const [side,amount,decimals] of [['X',availableX,decimalsX],['Y',availableY,decimalsY]]){
    if(amount<=0)continue;
    const own=side==='X'?'amountXRaw':'amountYRaw',other=side==='X'?'amountYRaw':'amountXRaw';
    const eligible=[...map.values()].filter(b=>Math.abs(b.binId-i.activeId)<=4&&(side==='X'?b.binId>=i.activeId:b.binId<=i.activeId)&&raw(b[own],64)>0n&&raw(b[other],64)===0n&&raw(b.liquiditySupplyRaw)>0n&&orders.every(k=>b.version===2?b[k]===null:raw(b[k],64)===0n)).sort((a,b)=>Math.abs(a.binId-i.activeId)-Math.abs(b.binId-i.activeId)).slice(0,4);
@@ -66,13 +66,13 @@ export function fixedPaperReport({snapshot,budget}){
   const best=bins.length?{family,feasible:true,action:{type:'OPEN'},allocation:{lowerBinId:Math.min(...bins.map(b=>b.binId)),upperBinId:Math.max(...bins.map(b=>b.binId)),bins}}:null;
   families.push({family,best});
  }
- return {schemaVersion:1,pool:i.pool,status:'RESEARCH_DIAGNOSTIC_UNVERIFIED',executionReady:false,decisionReady:false,protocolExact:false,calibrated:false,market:{...i,decimalsX,decimalsY:9},planPreview:{status:'RESEARCH_PLAN_PREVIEW_UNVERIFIED',scope:'NEW_POSITION_ONLY',executionReady:false,decisionReady:false,families,selected:null,adaptiveReason:'ADAPTIVE_RESEARCH_INPUT_REQUIRED',basis:'FIXED_OBSERVED_BIN_CONTROL',allocationFraction:.05,width:4}};
+ return {schemaVersion:1,pool:i.pool,status:'RESEARCH_DIAGNOSTIC_UNVERIFIED',executionReady:false,decisionReady:false,protocolExact:false,calibrated:false,market:{...i,decimalsX,decimalsY},planPreview:{status:'RESEARCH_PLAN_PREVIEW_UNVERIFIED',scope:'NEW_POSITION_ONLY',executionReady:false,decisionReady:false,families,selected:null,adaptiveReason:'ADAPTIVE_RESEARCH_INPUT_REQUIRED',basis:'FIXED_OBSERVED_BIN_CONTROL',allocationFraction:.05,width:4}};
 }
 export function mapPaperPlans({snapshot,report,budget}){
  const result={schemaVersion:1,scope:'PAPER_SHARE_MAPPING_DIAGNOSTIC_ONLY',status:'BLOCKED',reason:null,pool:snapshot?.identity?.pool??null,modelEligible:false,protocolExact:false,pnlReady:false,executionReady:false,rows:[]};
  try{
   const {identity:i,map}=snapshotRows(snapshot),m=report?.market,p=report?.planPreview;
-  assert(report?.schemaVersion===1&&report.pool===i.pool&&report.status==='RESEARCH_DIAGNOSTIC_UNVERIFIED'&&report.executionReady===false&&report.decisionReady===false&&report.protocolExact===false&&report.calibrated===false&&m?.slot===i.slot&&m.rawHash===i.rawHash&&m.mintX===i.mintX&&m.mintY===i.mintY&&m.activeId===i.activeId&&m.binStep===i.binStep&&i.sides?.length===2&&i.sides[0].mint===i.mintX&&i.sides[1].mint===i.mintY&&m.decimalsX===i.sides[0].decimals&&m.decimalsY===9&&i.sides[1].decimals===9,'PAPER_SHARE_REPORT_SCOPE');
+  assert(report?.schemaVersion===1&&report.pool===i.pool&&report.status==='RESEARCH_DIAGNOSTIC_UNVERIFIED'&&report.executionReady===false&&report.decisionReady===false&&report.protocolExact===false&&report.calibrated===false&&m?.slot===i.slot&&m.rawHash===i.rawHash&&m.mintX===i.mintX&&m.mintY===i.mintY&&m.activeId===i.activeId&&m.binStep===i.binStep&&i.sides?.length===2&&i.sides[0].mint===i.mintX&&i.sides[1].mint===i.mintY&&m.decimalsX===i.sides[0].decimals&&m.decimalsY===i.sides[1].decimals&&validQuoteOrientation(i.orientation,i.sides[1].decimals),'PAPER_SHARE_REPORT_SCOPE');
   assert(p?.status==='RESEARCH_PLAN_PREVIEW_UNVERIFIED'&&p.scope==='NEW_POSITION_ONLY'&&p.executionReady===false&&p.decisionReady===false&&Array.isArray(p.families)&&p.families.length===7&&new Set(p.families.map(r=>r.family)).size===7&&modes.every(k=>p.families.some(r=>r.family===k)),'PAPER_SHARE_PLAN_SCOPE');
   assert(budget?.allowDispose===false&&raw(budget.memeRaw,64)+raw(budget.solRaw,64)>0n&&Number.isFinite(budget.minSolReserve)&&budget.minSolReserve>=0&&Number.isFinite(budget.operationCostSol)&&budget.operationCostSol>=0,'PAPER_SHARE_BUDGET');
   const maxBinShare=budget.maxBinShare??.1;assertProjectedShareLimit([],maxBinShare);

@@ -11,7 +11,8 @@ from pathlib import Path
 
 def _load_env():
     """Load .env file if it exists (no dependency on python-dotenv)."""
-    env_path = Path(__file__).parent / ".env"
+    root_env = Path(__file__).resolve().parents[1] / ".env"
+    env_path = root_env if root_env.exists() else (Path(__file__).parent / ".env")
     if not env_path.exists():
         return
     with open(env_path) as f:
