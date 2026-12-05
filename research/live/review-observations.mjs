@@ -76,12 +76,24 @@ export function targetPoolReference(m,now,maxAgeMs=120000){
  const positive=v=>typeof v==='string'&&/^[1-9]\d{0,38}$/.test(v);
  assert(positive(active?.priceQ64Raw),'PAPER_TARGET_PRICE_UNAVAILABLE');
  const q=BigInt(active.priceQ64Raw),price=Number(q)/2**64*10**(m.decimalsX-m.decimalsY);
+ const hasStep=Number.isInteger(m.binStep)&&m.binStep>0;
+ const bandBps=hasStep?Math.max(200,Math.min(1000,8*m.binStep)):200;
+ const minNum=BigInt(10000-bandBps);
  let depth=0n;
- for(let id=m.activeId;map.has(id);id--){
-  const b=map.get(id);
-  if(!positive(b.priceQ64Raw)||BigInt(b.priceQ64Raw)*10000n<q*9800n)break;
-  assert(typeof b.amountYRaw==='string'&&/^\d{1,20}$/.test(b.amountYRaw),'PAPER_TARGET_DEPTH_INVALID');
-  depth+=BigInt(b.amountYRaw);
+ if(hasStep){
+  for(const b of m.bins){
+   if(!Number.isInteger(b.binId)||b.binId>m.activeId)continue;
+   if(!positive(b.priceQ64Raw)||BigInt(b.priceQ64Raw)*10000n<q*minNum)continue;
+   assert(typeof b.amountYRaw==='string'&&/^\d{1,20}$/.test(b.amountYRaw),'PAPER_TARGET_DEPTH_INVALID');
+   depth+=BigInt(b.amountYRaw);
+  }
+ }else{
+  for(let id=m.activeId;map.has(id);id--){
+   const b=map.get(id);
+   if(!positive(b.priceQ64Raw)||BigInt(b.priceQ64Raw)*10000n<q*9800n)break;
+   assert(typeof b.amountYRaw==='string'&&/^\d{1,20}$/.test(b.amountYRaw),'PAPER_TARGET_DEPTH_INVALID');
+   depth+=BigInt(b.amountYRaw);
+  }
  }
  assert(finite(price,Number.MIN_VALUE)&&finite(Number(depth)/scaleY,0),'PAPER_TARGET_NUMERIC_DOMAIN');
  const actX=/^\d{1,20}$/.test(active?.amountXRaw??'')?Number(active.amountXRaw)/10**m.decimalsX:0,actY=/^\d{1,20}$/.test(active?.amountYRaw??'')?Number(active.amountYRaw)/scaleY:0,actTot=actX*price+actY;

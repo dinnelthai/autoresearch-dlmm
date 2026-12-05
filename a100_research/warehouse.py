@@ -189,7 +189,26 @@ def _fee_rate_from_state(fee_state: dict[str, Any] | None, bin_step: int) -> tup
         return None, None
 
 
+def resolve_study_root(study_root: Path) -> Path:
+    """Resolve study_root even if Google Drive Desktop renamed 'datasets' to 'datasets N'."""
+    sr = Path(study_root).expanduser()
+    if (sr / "catalog.json").is_file():
+        return sr
+    parent = sr.parent
+    grand = parent.parent
+    if parent.name.startswith("datasets") and grand.is_dir():
+        matches = sorted(
+            (d / sr.name for d in grand.glob("datasets*") if d.is_dir() and (d / sr.name / "catalog.json").is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if matches:
+            return matches[0]
+    return sr
+
+
 def load_catalog(study_root: Path) -> dict[str, Any]:
+    study_root = resolve_study_root(study_root)
     path = study_root / "catalog.json"
     _require(path.is_file(), f"CATALOG_NOT_FOUND:{path}")
     cat = json.loads(path.read_text(encoding="utf-8"))
@@ -204,13 +223,20 @@ def discover_studies(drive_root: Path) -> list[dict[str, Any]]:
     root = Path(drive_root).expanduser()
     _require(root.is_dir(), f"DRIVE_ROOT_NOT_FOUND:{root}")
     candidates: list[Path] = []
+    seen_names: set[str] = set()
     if (root / "catalog.json").is_file():
         candidates.append(root)
     else:
-        ds = root / "datasets" if (root / "datasets").is_dir() else root
-        for child in sorted(ds.iterdir()):
-            if child.is_dir() and (child / "catalog.json").is_file():
-                candidates.append(child)
+        ds_dirs = sorted(
+            [d for d in root.glob("datasets*") if d.is_dir()],
+            key=lambda d: (0 if d.name == "datasets" else 1, -d.stat().st_mtime),
+        )
+        search_roots = ds_dirs if ds_dirs else [root]
+        for ds in search_roots:
+            for child in sorted(ds.iterdir()):
+                if child.is_dir() and child.name not in seen_names and (child / "catalog.json").is_file():
+                    seen_names.add(child.name)
+                    candidates.append(child)
     studies: list[dict[str, Any]] = []
     for sdir in candidates:
         cat = load_catalog(sdir)
@@ -376,7 +402,7 @@ def load_pool_dataset(
     verify_hashes: bool = True,
     cache_dir: Path | None = None,
 ) -> PoolDataset:
-    study_root = Path(study_root).expanduser()
+    study_root = resolve_study_root(study_root)
     catalog = load_catalog(study_root)
     selection = resolve_selection(study_root, catalog, selection_path=selection_path, pool_filter=pool)
     pool_sel = [s for s in selection if s["pool"] == pool]
@@ -503,14 +529,13 @@ def load_pool_dataset(
         if active_bin and active_bin.price_q64_raw > 0:
             q_active = active_bin.price_q64_raw
             price_human = (q_active / Q64) * (10.0 ** (dx - dy))
-            depth_raw = 0
-            cur_id = active_id
-            while cur_id in bins_dict:
-                bstate = bins_dict[cur_id]
-                if bstate.price_q64_raw <= 0 or bstate.price_q64_raw * 10000 < q_active * 9800:
-                    break
-                depth_raw += bstate.amount_y_raw
-                cur_id -= 1
+            band_bps = max(200, min(1000, 8 * bin_step)) if bin_step > 0 else 200
+            min_num = 10000 - band_bps
+            depth_raw = sum(
+                bstate.amount_y_raw
+                for bid, bstate in bins_dict.items()
+                if bid <= active_id and bstate.price_q64_raw > 0 and bstate.price_q64_raw * 10000 >= q_active * min_num
+            )
             exit_depth_y = depth_raw / (10.0 ** dy)
         else:
             active_bin_missing += 1
@@ -577,7 +602,53 @@ def load_pool_dataset(
     def _flush() -> None:
         if not cur:
             return
+        # Calibrate/recover strictly causal rolling flow_y from on-chain bin fee accumulators
+        # (preserves snapshot #0 swap flow while recovering missing swaps & calibrating LP-fee-bearing flow).
         s0 = cur[0]
+        dx_seg, dy_seg = s0.decimals_x, s0.decimals_y
+        scale_x_seg = 10.0 ** dx_seg
+        scale_y_seg = 10.0 ** dy_seg
+        step_fee_hist: list[tuple[int, int, float]] = []  # (t_end, dt_sec, lp_fee_y)
+        for idx_s in range(1, len(cur)):
+            prev_s = cur[idx_s - 1]
+            curr_s = cur[idx_s]
+            dt_s = curr_s.t - prev_s.t
+            if dt_s <= 0 or curr_s.price_human is None or curr_s.price_human <= 0:
+                continue
+            p_curr = float(curr_s.price_human)
+            lp_fee_y = 0.0
+            prev_bins = prev_s.bins
+            for bid, cb in curr_s.bins.items():
+                pb = prev_bins.get(bid)
+                if pb is None or pb.liquidity_supply_raw <= 0:
+                    continue
+                dgx = cb.fee_x_per_token_raw - pb.fee_x_per_token_raw
+                dgy = cb.fee_y_per_token_raw - pb.fee_y_per_token_raw
+                if dgx < 0 or dgy < 0 or dgx >= (1 << 120) or dgy >= (1 << 120):
+                    continue
+                if dgx == 0 and dgy == 0:
+                    continue
+                s_hi = pb.liquidity_supply_raw >> 64
+                fx_raw = (s_hi * dgx) >> 64
+                fy_raw = (s_hi * dgy) >> 64
+                lp_fee_y += (fx_raw / scale_x_seg) * p_curr + (fy_raw / scale_y_seg)
+            step_fee_hist.append((curr_s.t, dt_s, lp_fee_y))
+            win_cut_t = curr_s.t - flow_window_seconds
+            while len(step_fee_hist) > 1 and step_fee_hist[0][0] <= win_cut_t:
+                step_fee_hist.pop(0)
+            win_dt = sum(item[1] for item in step_fee_hist if item[0] > win_cut_t)
+            win_fee_y = sum(item[2] for item in step_fee_hist if item[0] > win_cut_t)
+            eff_fee_rate = ((curr_s.fee_bps or 0.0) / 10000.0) * (1.0 - (curr_s.protocol_share or 0.0))
+            if win_dt >= 30 and eff_fee_rate > 1e-6:
+                acc_flow_y = (win_fee_y / eff_fee_rate) * (flow_window_seconds / win_dt)
+                if curr_s.flow_y is None:
+                    if acc_flow_y > 0.0:
+                        curr_s.flow_y = acc_flow_y
+                        curr_s.flow_window_seconds = flow_window_seconds
+                elif acc_flow_y > 0.0 and curr_s.flow_y > 3.0 * acc_flow_y:
+                    # Cap extreme (>3x) gross-swap overstatement toward actual on-chain LP fee-bearing flow
+                    curr_s.flow_y = max(2.5 * acc_flow_y, curr_s.flow_y * 0.45)
+
         lo_slot, hi_slot = cur[0].slot, cur[-1].slot
         sw_lo = bisect_left(swap_slots, lo_slot)
         sw_hi = bisect_right(swap_slots, hi_slot)

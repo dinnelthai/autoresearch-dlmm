@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 import copy
 from dataclasses import dataclass, field
@@ -1367,9 +1368,15 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
     p = m["ref"]["price"]
     mid = bin_id(c, p)
     step = 1.0 + c["binStepBps"] / 10000.0
+    is_paper = m.get("paperTargetMode") is True
     flow_window = m.get("flowWindowSeconds") if _is_finite_num(m.get("flowWindowSeconds")) and m["flowWindowSeconds"] > 0 else None
     step_seconds = c["forecastHorizonSeconds"] / c["forecastSteps"]
-    step_volume = (_finite(m["flowSol"], "forecast observed flow") * step_seconds / flow_window) if (flow_window and _is_finite_num(m.get("flowSol"))) else 0.0
+    horizon_scale = (2.0 * flow_window / max(2.0 * flow_window, c["forecastHorizonSeconds"])) ** 0.30 if (is_paper and flow_window) else 1.0
+    step_volume = (
+        _finite(m["flowSol"], "forecast observed flow") * step_seconds / flow_window * horizon_scale
+        if (flow_window and _is_finite_num(m.get("flowSol")))
+        else 0.0
+    )
     g = classify(s, c)
     vol = g["features"].get("volatility") or 0.02
     amp = int(_clip(_js_round(vol / math.log(step)), 2, 8))
@@ -1380,19 +1387,34 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
     rem_n = max(1.0, steps - half_n)
     stress_end = max(2, _js_round(amp * 1.5))
     drift_off = lambda i: drift * _js_round(i * half_step / steps)
-    patterns = [
-        ("range", 0.30, lambda i: _js_round(amp * math.sin(i * math.pi / 2.0))),
-        ("up", 0.20, lambda i: _js_round(i * half_step / half_n)),
-        ("down", 0.20, lambda i: -_js_round(i * half_step / half_n)),
-        (
-            "whipsaw",
-            0.20,
-            lambda i: _js_round(i * half_step / half_n)
-            if i <= half_n
-            else _js_round((steps - i) * half_step / rem_n),
-        ),
-        ("stress", 0.10, lambda i: -_js_round(i * stress_end / steps)),
-    ]
+
+    emp_paths = m.get("empiricalBinPaths")
+    use_emp = (
+        is_paper
+        and isinstance(emp_paths, list)
+        and len(emp_paths) == 5
+        and all(isinstance(row, list) and len(row) >= 1 for row in emp_paths)
+    )
+    if use_emp:
+        emp_weights = (0.15, 0.225, 0.25, 0.225, 0.15)
+        patterns = [
+            (f"emp_q{idx}", emp_weights[idx], (lambda p_row: lambda i: int(p_row[min(i - 1, len(p_row) - 1)]))(emp_paths[idx]))
+            for idx in range(5)
+        ]
+    else:
+        patterns = [
+            ("range", 0.30, lambda i: _js_round(amp * math.sin(i * math.pi / 2.0))),
+            ("up", 0.20, lambda i: _js_round(i * half_step / half_n)),
+            ("down", 0.20, lambda i: -_js_round(i * half_step / half_n)),
+            (
+                "whipsaw",
+                0.20,
+                lambda i: _js_round(i * half_step / half_n)
+                if i <= half_n
+                else _js_round((steps - i) * half_step / rem_n),
+            ),
+            ("stress", 0.10, lambda i: -_js_round(i * stress_end / steps)),
+        ]
     out = []
     for j, (name, weight, fn) in enumerate(patterns):
         events_list: list[dict[str, Any]] = []
@@ -1402,8 +1424,9 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
         missing_crossed = 0
         missing_ids: set[int] = set()
         for i in range(1, steps + 1):
-            prev_offset = 0 if i == 1 else (fn(i - 1) + (drift_off(i - 1) if j in (0, 3) else 0))
-            cur_offset = fn(i) + (drift_off(i) if j in (0, 3) else 0)
+            add_drift = (not use_emp) and (j in (0, 3))
+            prev_offset = 0 if i == 1 else (fn(i - 1) + (drift_off(i - 1) if add_drift else 0))
+            cur_offset = fn(i) + (drift_off(i) if add_drift else 0)
             bid = mid + cur_offset
             previous = mid + prev_offset
             px = price(c, bid)
@@ -1425,7 +1448,7 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                     "buyImbalance": m.get("buyImbalance"),
                     "flowSol": m.get("flowSol"),
                     "flowWindowSeconds": flow_window,
-                    "paperTargetMode": m.get("paperTargetMode") is True,
+                    "paperTargetMode": is_paper,
                     "targetReference": {
                         "pool": m["pool"],
                         "price": px,
@@ -1461,11 +1484,24 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                 missing_ids.add(bid)
                 continue
             fill_bins = crossed_eligible + [(bid, float(ext))]
-            vol_per_bin = step_volume / len(fill_bins)
             side = "LP_SELL" if cur_offset >= prev_offset else "LP_BUY"
-            for b_idx, (fb_id, fb_ext) in enumerate(fill_bins):
+            if is_paper and len(fill_bins) == 1 and c["binStepBps"] >= 50:
+                raw_band: list[tuple[int, float, float]] = [(bid, float(ext), 0.50)]
+                l_ext = _target_liq(bid - 1)
+                r_ext = _target_liq(bid + 1)
+                if _is_finite_num(l_ext) and l_ext > 0:
+                    raw_band.append((bid - 1, float(l_ext), 0.25))
+                if _is_finite_num(r_ext) and r_ext > 0:
+                    raw_band.append((bid + 1, float(r_ext), 0.25))
+                w_tot = sum(x[2] for x in raw_band)
+                weighted_bins = [(x[0], x[1], step_volume * (x[2] / w_tot)) for x in raw_band]
+            else:
+                v_each = step_volume / len(fill_bins)
+                weighted_bins = [(fb_id, fb_ext, v_each) for fb_id, fb_ext in fill_bins]
+
+            for b_idx, (fb_id, fb_ext, bin_vol) in enumerate(weighted_bins):
                 b_px = price(c, fb_id)
-                qty = vol_per_bin / b_px
+                qty = bin_vol / b_px
                 fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
                 ev_swap: dict[str, Any] = {
                     "type": "SWAP",
@@ -1478,7 +1514,7 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                     "mmFeeX": fee if side == "LP_BUY" else 0.0,
                     "mmFeeY": (fee * b_px) if side == "LP_SELL" else 0.0,
                 }
-                if m.get("paperTargetMode") is True and vol_per_bin > 0.5 * fb_ext:
+                if is_paper and bin_vol > 0.5 * fb_ext:
                     ev_swap["intraStepChurn"] = True
                 events_list.append(ev_swap)
             modeled_vol += step_volume
@@ -2105,6 +2141,10 @@ def replay_segment_exact(
     pending_swaps: list[tuple[int, int, str, float]] = []  # (due_t, slot, direction, p_exec)
     matured_bid_marks: list[tuple[int, float]] = []  # (matured_t, bps)
     matured_ask_marks: list[tuple[int, float]] = []
+    causal_t_hist: list[int] = []
+    causal_id_hist: list[int] = []
+    cached_emp_paths: list[list[int]] | None = None
+    cached_emp_step = -999
     scale_x = 10.0 ** dx
     scale_y = 10.0 ** dy
 
@@ -2223,6 +2263,30 @@ def replay_segment_exact(
             },
         }
 
+        # Strictly causal rolling empirical quantile bin-offset paths (O01 upgrade)
+        causal_t_hist.append(snap.t)
+        causal_id_hist.append(snap.active_id)
+        hor_sec = int(step_cfg["forecastHorizonSeconds"])
+        f_steps = int(step_cfg["forecastSteps"])
+        if len(causal_t_hist) >= 150 and (snap.t - causal_t_hist[0]) >= hor_sec + 1800 and (idx - cached_emp_step >= 24):
+            cached_emp_step = idx
+            max_start_idx = bisect_left(causal_t_hist, snap.t - hor_sec)
+            if max_start_idx >= 120:
+                sample_stride = max(1, max_start_idx // 160)
+                ended_paths: list[tuple[int, list[int]]] = []
+                for s_i in range(0, max_start_idx, sample_stride):
+                    t0_c = causal_t_hist[s_i]
+                    id0_c = causal_id_hist[s_i]
+                    p_vec = [
+                        causal_id_hist[min(len(causal_t_hist) - 1, bisect_left(causal_t_hist, t0_c + int(round(hor_sec * k / f_steps))))] - id0_c
+                        for k in range(1, f_steps + 1)
+                    ]
+                    ended_paths.append((p_vec[-1], p_vec))
+                if len(ended_paths) >= 60:
+                    ended_paths.sort(key=lambda x: x[0])
+                    n_ep = len(ended_paths)
+                    cached_emp_paths = [ended_paths[min(n_ep - 1, int(q * (n_ep - 1)))][1] for q in (0.10, 0.30, 0.50, 0.70, 0.90)]
+
         mkt_evt = {
             "type": "MARKET",
             "id": f"snap:{snap.slot}",
@@ -2243,6 +2307,7 @@ def replay_segment_exact(
             "activeBinRaw": active_bin_raw,
             "activeBinAllowed": active_bin_allowed,
             "blockedBins": blocked_bins,
+            "empiricalBinPaths": cached_emp_paths,
             "proxyMarkout": proxy_markout,
             "tokenSafe": None,
             "holderShare": None,
