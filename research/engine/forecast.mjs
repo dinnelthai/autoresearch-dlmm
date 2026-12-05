@@ -46,7 +46,9 @@ function forecast(s,c){
       const side=currOff>=prevOff?"LP_SELL":"LP_BUY";
       for(let bIdx=0;bIdx<fillBins.length;bIdx++){
         const fb=fillBins[bIdx],bPx=price(c,fb.bin),qty=volPerBin/bPx,fee=qty*c.feeBps/10000*(1-c.protocolShare);
-        events.push({type:"SWAP",id:"f"+j+"s"+i+"_"+bIdx,t,bin:fb.bin,side,baseQty:qty,externalLiquiditySol:fb.ext,mmFeeX:side==="LP_BUY"?fee:0,mmFeeY:side==="LP_SELL"?fee*bPx:0});
+        const ev={type:"SWAP",id:"f"+j+"s"+i+"_"+bIdx,t,bin:fb.bin,side,baseQty:qty,externalLiquiditySol:fb.ext,mmFeeX:side==="LP_BUY"?fee:0,mmFeeY:side==="LP_SELL"?fee*bPx:0};
+        if(m.paperTargetMode===true&&volPerBin>0.5*fb.ext)ev.intraStepChurn=true;
+        events.push(ev);
       }
       modeledVolumeSol+=stepVolume;
     }

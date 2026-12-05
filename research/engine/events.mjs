@@ -11,7 +11,7 @@ function swap(s,c,e){
   if(share>c.maxBinShare+EPS){s.quality.push({id:e.id,reason:"FROZEN_PATH_SHARE_LIMIT",share});return {status:'SHARE_LIMIT',requestedBaseQty:0,filledBaseQty:0,share};}
   const requested=q*share,amount=Math.min(requested,e.side==="LP_BUY"?b.y/p:b.x);
   if(amount<EPS)return {status:'INVENTORY_UNAVAILABLE',requestedBaseQty:requested,filledBaseQty:0,share};
-  const d=e.side==="LP_BUY"?amount:-amount,ratio=amount/q,feeX=fx*ratio,feeY=fy*ratio;
+  const d=e.side==="LP_BUY"?amount:-amount,ratio=e.intraStepChurn===true&&requested>amount?requested/q:amount/q,feeX=fx*ratio,feeY=fy*ratio;
   b.x=Math.max(0,b.x+d);b.y=Math.max(0,b.y-d*p);s.pendingFees.x+=feeX;s.pendingFees.y+=feeY;s.feesEarned.x+=feeX;s.feesEarned.y+=feeY;
   const ref=fresh(s,c,e.t)?s.market.ref.price:null;
   s.fills.push({id:e.id,t:e.t,kind:"LP",bin:e.bin,q:d,price:p,reference:ref,feeX,feeY,share,requestedBaseQty:requested,filledBaseQty:amount,inventoryLimited:amount+EPS<requested});

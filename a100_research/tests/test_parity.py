@@ -464,6 +464,78 @@ console.log(JSON.stringify({
             self.assertIsNone(out["challenger"])
             self.assertIsNone(out["verifiedRows"][1]["test"])
 
+    def test_o04_active_bin_dust_fallback_and_share_cap_spillover(self) -> None:
+        from a100_research.engine import deploy, price
+        from a100_research.ledger import map_human_bins_to_shares, scaled_float
+        from a100_research.warehouse import BinState
+
+        # Reproduce real 9ToMYnmE dust-residue active bin (x=52, y=871M) + thin adjacent bin
+        c = config({"binStepBps": 20, "anchorPrice": 1.0, "maxBinShare": 0.1, "minSolReserve": 1.0})
+        bins = plan_bins(
+            c,
+            1.0,
+            4.0,
+            4.0,
+            {"shape": "curve", "width": 4, "active": 0.2},
+            active_bin_ratio=0.9999999,
+            active_bin_raw={"xRaw": 52, "yRaw": 871019488, "decimalsX": 6, "decimalsY": 6},
+            active_bin_allowed=True,
+        )
+        # Active bin cannot accept proportional integer deposit -> cleanly spilled to adjacent one-sided bins
+        self.assertFalse(any(b["id"] == 0 for b in bins))
+        self.assertAlmostEqual(sum(b["x"] for b in bins), 4.0, places=9)
+        self.assertAlmostEqual(sum(b["y"] for b in bins), 4.0, places=9)
+
+        # Reproduce thin adjacent bin (ext=10, 10% cap=1.0) overflowing into deeper neighbors
+        s = new_state({"entry": "holding", "pool": "THIN", "meme": 5.0, "sol": 5.0, "initialPrice": 1.0}, c)
+        s["market"] = {"paperTargetMode": True, "activeBinRatio": None, "activeBinAllowed": False, "ref": {"valid": True, "price": 1.0, "depth": 100.0, "expiresAt": 9999}}
+        s["poolBins"] = {-4: 100.0, -3: 100.0, -2: 100.0, -1: 10.0, 1: 10.0, 2: 100.0, 3: 100.0, 4: 100.0}
+        deploy(s, c, 1.0, {"shape": "curve", "width": 4, "bidFraction": 0.8, "askFraction": 0.8, "active": 0.2})
+        # Every deployed bin must strictly respect 10% share limit against external liquidity
+        for b in s["bins"]:
+            ext = s["poolBins"][b["id"]]
+            self.assertLessEqual(b["liquidity"] / (ext + b["liquidity"]), 0.10)
+        # And verify exact integer mapping succeeds without PAPER_SHARE_LIMIT_OR_DUST
+        bmap = {}
+        for bid, ext in s["poolBins"].items():
+            px = price(c, bid)
+            bmap[bid] = BinState(
+                bin_id=bid,
+                amount_x_raw=scaled_float(ext / px, 6) if bid > 0 else 0,
+                amount_y_raw=scaled_float(ext, 6) if bid < 0 else 0,
+                price_q64_raw=int(px * (1 << 64)),
+                liquidity_supply_raw=10**18,
+                fee_x_per_token_raw=0,
+                fee_y_per_token_raw=0,
+                array_version=2,
+            )
+        allocs = map_human_bins_to_shares(bmap, 0, s["bins"], 6, 6, scaled_float(5.0, 6), scaled_float(5.0, 6), 1.0, 0.002, 0.1)
+        self.assertEqual(len(allocs), len(s["bins"]))
+
+    def test_o03_multi_turn_churn_forecast_scales_with_horizon(self) -> None:
+        from a100_research.engine import evaluate, event, forecast
+
+        fees = []
+        for hor in (480, 3600):
+            c = config({"binStepBps": 20, "anchorPrice": 1.0, "feeBps": 20, "forecastHorizonSeconds": hor, "executionDelaySeconds": 0})
+            s = new_state({"entry": "holding", "pool": "CHURN", "meme": 5.0, "sol": 5.0, "initialPrice": 1.0}, c)
+            for i in range(5):
+                t = i * 60
+                event(s, c, {
+                    "type": "MARKET", "id": f"m{i}", "t": t, "pool": "CHURN", "references": [],
+                    "paperTargetMode": True,
+                    "targetReference": {"pool": "CHURN", "price": 1.0, "depth": 500.0, "basis": "TARGET_BIN_SNAPSHOT", "observedAt": t, "availableAt": t},
+                    "exitDepth": 500.0, "flowSol": 1000.0, "flowWindowSeconds": 240,
+                    "tokenSafe": None, "holderShare": None, "holderOutflow": None, "buyImbalance": 0.0,
+                })
+            s["poolBins"] = {b: 50.0 for b in range(-12, 13)}
+            sc = forecast(s, c)
+            ev = evaluate(s, c, {"type": "OPEN", "spec": {"shape": "spot", "width": 4, "bidFraction": 0.5, "askFraction": 0.5, "active": 0.0}}, sc)
+            self.assertTrue(ev["feasible"])
+            fees.append(ev["expectedFee"])
+        # Longer horizon must yield strictly higher predicted fees instead of flatlining at 1x bin turnover
+        self.assertGreater(fees[1], fees[0] * 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

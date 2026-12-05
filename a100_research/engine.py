@@ -759,6 +759,158 @@ def weights(n: int, shape: str, alpha: float, skew: float = 0.0) -> list[float]:
     return [x / tot for x in raw]
 
 
+def _exact_human(raw_i: int, decimals: int) -> float:
+    """Return a float whose IEEE-754 exact floor scaling equals raw_i."""
+    if raw_i <= 0:
+        return 0.0
+    v = raw_i / (10 ** decimals)
+    if scaled_float(v, decimals) < raw_i:
+        v = math.nextafter(v, math.inf)
+    return v
+
+
+def _snap_active_bin_integer(
+    act_x: float,
+    act_y: float,
+    raw_info: dict[str, Any],
+) -> tuple[float, float]:
+    """Snap active-bin (x, y) to exact integer proportionality matching ledger.proportional_share."""
+    x_raw = int(raw_info["xRaw"])
+    y_raw = int(raw_info["yRaw"])
+    dec_x = int(raw_info["decimalsX"])
+    dec_y = int(raw_info["decimalsY"])
+    sx = 10 ** dec_x
+    sy = 10 ** dec_y
+    if x_raw <= 0 and y_raw <= 0:
+        return 0.0, 0.0
+    if x_raw == 0:
+        dy_i = int(math.floor(max(0.0, act_y) * sy))
+        return 0.0, (_exact_human(dy_i, dec_y) if dy_i > 0 else 0.0)
+    if y_raw == 0:
+        dx_i = int(math.floor(max(0.0, act_x) * sx))
+        return ((_exact_human(dx_i, dec_x) if dx_i > 0 else 0.0), 0.0)
+    dx_lim = int(math.floor(max(0.0, act_x) * sx))
+    dy_lim = int(math.floor(max(0.0, act_y) * sy))
+    if dx_lim <= 0 or dy_lim <= 0:
+        return 0.0, 0.0
+    # Bound by tighter side in exact integer arithmetic so abs(dx*y - dy*x) <= max(x, y) always holds.
+    if dx_lim * y_raw <= dy_lim * x_raw:
+        dx_i = dx_lim
+        dy_i = (dx_i * y_raw + x_raw // 2) // x_raw
+        if dy_i > dy_lim:
+            dy_i = dy_lim
+    else:
+        dy_i = dy_lim
+        dx_i = (dy_i * x_raw + y_raw // 2) // y_raw
+        if dx_i > dx_lim:
+            dx_i = dx_lim
+    if dx_i <= 0 or dy_i <= 0 or abs(dx_i * y_raw - dy_i * x_raw) > max(x_raw, y_raw):
+        return 0.0, 0.0
+    hx = _exact_human(dx_i, dec_x)
+    hy = _exact_human(dy_i, dec_y)
+    rx = scaled_float(hx, dec_x)
+    ry = scaled_float(hy, dec_y)
+    if rx <= 0 or ry <= 0 or abs(rx * y_raw - ry * x_raw) > max(x_raw, y_raw):
+        return 0.0, 0.0
+    return hx, hy
+
+
+def _cap_bins_to_pool_liquidity(
+    bins: list[dict[str, Any]],
+    pool_bins: dict[int, float],
+    c: dict[str, Any],
+    mid: int,
+    active_bin_raw: dict[str, Any] | None = None,
+    blocked_bins: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Cap each planned bin strictly below maxBinShare (and 10% ledger share limit) and spill overflow."""
+    if not bins or not pool_bins:
+        return bins
+    blocked = blocked_bins or set()
+    # Stay strictly below both ledger's share*10 <= s (<= 1/11 of projected supply) and configured maxBinShare.
+    max_ratio = min(float(c["maxBinShare"]), 0.10)
+    # Since share = dep / (ext + dep) <= max_ratio => dep <= ext * max_ratio / (1 - max_ratio),
+    # and ledger also requires dep <= ext / 10 (share * 10 <= s), use conservative 0.90 safety factor.
+    cap_factor = min(max_ratio / max(EPS, 1.0 - max_ratio), 0.10) * 0.90
+
+    caps: dict[int, float] = {}
+    for b in bins:
+        bid = int(b["id"])
+        ext = pool_bins.get(bid)
+        if bid in blocked or ext is None or not math.isfinite(ext) or ext <= EPS:
+            caps[bid] = 0.0
+        else:
+            caps[bid] = float(ext) * cap_factor
+
+    excess_x = 0.0
+    excess_y = 0.0
+    kept: list[dict[str, Any]] = []
+    for b in bins:
+        bid = int(b["id"])
+        cap_val = caps[bid]
+        nb = dict(b)
+        if cap_val <= EPS:
+            excess_x += nb["x"]
+            excess_y += nb["y"]
+            continue
+        if nb["liquidity"] > cap_val:
+            scale = cap_val / nb["liquidity"]
+            nx = nb["x"] * scale
+            ny = nb["y"] * scale
+            if bid == mid and active_bin_raw is not None:
+                nx, ny = _snap_active_bin_integer(nx, ny, active_bin_raw)
+            excess_x += max(0.0, nb["x"] - nx)
+            excess_y += max(0.0, nb["y"] - ny)
+            nb["x"] = nx
+            nb["y"] = ny
+            nb["liquidity"] = nx * price(c, bid) + ny
+        if nb["liquidity"] > EPS:
+            kept.append(nb)
+
+    # Redistribute capped Y excess to eligible bid bins (id < mid) with headroom, and X excess to ask bins (id > mid).
+    if excess_y > EPS:
+        bid_targets = [b for b in kept if int(b["id"]) < mid and caps[int(b["id"])] - b["liquidity"] > EPS]
+        rem_y = excess_y
+        for _ in range(3):
+            if rem_y <= EPS or not bid_targets:
+                break
+            headrooms = [max(0.0, caps[int(b["id"])] - b["liquidity"]) for b in bid_targets]
+            tot_h = sum(headrooms)
+            if tot_h <= EPS:
+                break
+            used = 0.0
+            for b, h in zip(bid_targets, headrooms):
+                add_y = min(h, rem_y * (h / tot_h))
+                if add_y > EPS:
+                    b["y"] += add_y
+                    b["liquidity"] += add_y
+                    used += add_y
+            rem_y -= used
+            bid_targets = [b for b in bid_targets if caps[int(b["id"])] - b["liquidity"] > EPS]
+
+    if excess_x > EPS:
+        ask_targets = [b for b in kept if int(b["id"]) > mid and caps[int(b["id"])] - b["liquidity"] > EPS]
+        rem_x = excess_x
+        for _ in range(3):
+            if rem_x <= EPS or not ask_targets:
+                break
+            headrooms = [max(0.0, caps[int(b["id"])] - b["liquidity"]) / price(c, int(b["id"])) for b in ask_targets]
+            tot_h = sum(headrooms)
+            if tot_h <= EPS:
+                break
+            used = 0.0
+            for b, h in zip(ask_targets, headrooms):
+                add_x = min(h, rem_x * (h / tot_h))
+                if add_x > EPS:
+                    b["x"] += add_x
+                    b["liquidity"] = b["x"] * price(c, int(b["id"])) + b["y"]
+                    used += add_x
+            rem_x -= used
+            ask_targets = [b for b in ask_targets if caps[int(b["id"])] - b["liquidity"] > EPS]
+
+    return [b for b in sorted(kept, key=lambda r: r["id"]) if b["liquidity"] > EPS]
+
+
 def plan_bins(
     c: dict[str, Any],
     p: float,
@@ -766,6 +918,8 @@ def plan_bins(
     ask: float,
     spec: dict[str, Any],
     active_bin_ratio: float | None = None,
+    active_bin_raw: dict[str, Any] | None = None,
+    active_bin_allowed: bool = True,
 ) -> list[dict[str, Any]]:
     mid = bin_id(c, p)
     n = spec["width"]
@@ -786,7 +940,10 @@ def plan_bins(
 
     act_x = ask * active
     act_y = bid * active
-    if active > 0.0 and _is_finite_num(active_bin_ratio) and 0.0 <= active_bin_ratio <= 1.0:
+    if not active_bin_allowed or active <= 0.0:
+        act_x = 0.0
+        act_y = 0.0
+    elif _is_finite_num(active_bin_ratio) and 0.0 <= active_bin_ratio <= 1.0:
         target_val = active * (ask * p_mid + bid)
         if active_bin_ratio <= EPS:
             act_y = 0.0
@@ -798,6 +955,8 @@ def plan_bins(
             max_val = min(target_val, bid / active_bin_ratio, (ask * p_mid) / (1.0 - active_bin_ratio))
             act_y = max_val * active_bin_ratio
             act_x = (max_val * (1.0 - active_bin_ratio)) / p_mid
+    if active > 0.0 and active_bin_allowed and active_bin_raw is not None and (act_x > 0.0 or act_y > 0.0):
+        act_x, act_y = _snap_active_bin_integer(act_x, act_y, active_bin_raw)
 
     rem_bid = max(0.0, bid - act_y)
     rem_ask = max(0.0, ask - act_x)
@@ -811,12 +970,23 @@ def plan_bins(
 
 
 def deploy(s: dict[str, Any], c: dict[str, Any], p: float, spec: dict[str, Any]) -> dict[str, float]:
-    ratio = (s.get("market") or {}).get("activeBinRatio")
+    mkt = s.get("market") or {}
+    ratio = mkt.get("activeBinRatio")
     ratio_val = float(ratio) if _is_finite_num(ratio) else None
-    cap = bid_cap(s, c, p, plan_bins(c, p, 1.0, 0.0, spec, active_bin_ratio=ratio_val))
+    active_raw = mkt.get("activeBinRaw")
+    active_allowed = mkt.get("activeBinAllowed", True) is not False
+    cap = bid_cap(
+        s,
+        c,
+        p,
+        plan_bins(c, p, 1.0, 0.0, spec, active_bin_ratio=ratio_val, active_bin_raw=active_raw, active_bin_allowed=active_allowed),
+    )
     bid = min(spec["bidFraction"] * cap, max(0.0, s["wallet"]["y"] - c["minSolReserve"]))
     ask = s["wallet"]["x"] * spec["askFraction"]
-    bins = plan_bins(c, p, bid, ask, spec, active_bin_ratio=ratio_val)
+    bins = plan_bins(c, p, bid, ask, spec, active_bin_ratio=ratio_val, active_bin_raw=active_raw, active_bin_allowed=active_allowed)
+    if mkt.get("paperTargetMode") is True and s.get("poolBins"):
+        blocked = set(mkt.get("blockedBins") or ())
+        bins = _cap_bins_to_pool_liquidity(bins, s["poolBins"], c, bin_id(c, p), active_bin_raw=active_raw, blocked_bins=blocked)
     s["wallet"]["y"] -= sum(b["y"] for b in bins)
     s["wallet"]["x"] -= sum(b["x"] for b in bins)
     for b in bins:
@@ -828,7 +998,7 @@ def deploy(s: dict[str, Any], c: dict[str, Any], p: float, spec: dict[str, Any])
         else:
             s["bins"].append(b)
     s["status"] = "OPEN" if s["bins"] else "FLAT"
-    return {"bid": bid, "ask": ask}
+    return {"bid": sum(b["y"] for b in bins), "ask": sum(b["x"] for b in bins)}
 
 
 def _pay(s: dict[str, Any], cost: float) -> None:
@@ -971,7 +1141,9 @@ def _swap_event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any]) -> dict
     if amount < EPS:
         return {"status": "INVENTORY_UNAVAILABLE", "requestedBaseQty": requested, "filledBaseQty": 0.0, "share": share}
     d = amount if e["side"] == "LP_BUY" else -amount
-    ratio = amount / q
+    # In paperTargetMode forecast steps, intra-step two-way churn earns fee proportional to bin share
+    # while net inventory conversion remains strictly bounded by single-side bin inventory `amount`.
+    ratio = (requested / q) if (e.get("intraStepChurn") is True and requested > amount) else (amount / q)
     fee_x = fx * ratio
     fee_y = fy * ratio
     b["x"] = max(0.0, b["x"] + d)
@@ -1255,19 +1427,20 @@ def forecast(s: dict[str, Any], c: dict[str, Any]) -> list[dict[str, Any]]:
                 b_px = price(c, fb_id)
                 qty = vol_per_bin / b_px
                 fee = qty * c["feeBps"] / 10000.0 * (1.0 - c["protocolShare"])
-                events_list.append(
-                    {
-                        "type": "SWAP",
-                        "id": f"f{j}s{i}_{b_idx}",
-                        "t": t,
-                        "bin": fb_id,
-                        "side": side,
-                        "baseQty": qty,
-                        "externalLiquiditySol": fb_ext,
-                        "mmFeeX": fee if side == "LP_BUY" else 0.0,
-                        "mmFeeY": (fee * b_px) if side == "LP_SELL" else 0.0,
-                    }
-                )
+                ev_swap: dict[str, Any] = {
+                    "type": "SWAP",
+                    "id": f"f{j}s{i}_{b_idx}",
+                    "t": t,
+                    "bin": fb_id,
+                    "side": side,
+                    "baseQty": qty,
+                    "externalLiquiditySol": fb_ext,
+                    "mmFeeX": fee if side == "LP_BUY" else 0.0,
+                    "mmFeeY": (fee * b_px) if side == "LP_SELL" else 0.0,
+                }
+                if m.get("paperTargetMode") is True and vol_per_bin > 0.5 * fb_ext:
+                    ev_swap["intraStepChurn"] = True
+                events_list.append(ev_swap)
             modeled_vol += step_volume
         out.append(
             {
@@ -1854,14 +2027,27 @@ def replay_segment_exact(
             for bid, b in snap.bins.items()
             if (b.amount_x_raw + b.amount_y_raw) > 0
         }
-        # Compute live Active Bin Y-value ratio for proportional Active Bin adaptation
+        # Compute live Active Bin Y-value ratio & exact integer feasibility for O04 Active Bin adaptation
         act_bin = snap.bins.get(snap.active_id)
         active_bin_ratio: float | None = None
-        if act_bin is not None:
+        active_bin_raw: dict[str, Any] | None = None
+        active_bin_allowed = False
+        if act_bin is not None and act_bin.liquidity_supply_raw > 0 and not act_bin.has_active_orders:
             ax_val = raw_to_human(act_bin.amount_x_raw, dx) * p
             ay_val = raw_to_human(act_bin.amount_y_raw, dy)
             if (ax_val + ay_val) > 0:
                 active_bin_ratio = ay_val / (ax_val + ay_val)
+                active_bin_raw = {
+                    "xRaw": act_bin.amount_x_raw,
+                    "yRaw": act_bin.amount_y_raw,
+                    "decimalsX": dx,
+                    "decimalsY": dy,
+                }
+                active_bin_allowed = True
+        blocked_bins = [
+            bid for bid, b in snap.bins.items()
+            if b.has_active_orders or b.liquidity_supply_raw <= 0 or b.array_version not in (2, 3)
+        ]
 
         # Advance strictly causal 30s proxy swap markout
         mk_sec = int(step_cfg["markoutSeconds"])
@@ -1920,6 +2106,9 @@ def replay_segment_exact(
             },
             "exitDepth": snap.exit_depth_y,
             "activeBinRatio": active_bin_ratio,
+            "activeBinRaw": active_bin_raw,
+            "activeBinAllowed": active_bin_allowed,
+            "blockedBins": blocked_bins,
             "proxyMarkout": proxy_markout,
             "tokenSafe": None,
             "holderShare": None,

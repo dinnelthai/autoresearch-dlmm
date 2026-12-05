@@ -68,12 +68,12 @@ def generate_parameter_grid(max_configs: int = 256, seed: int = 42) -> list[dict
 
     # Deterministic structured anchors around key economic hypotheses
     structured = [
-        {"lambda": 0.15, "kappaSol": 0.1, "targetRatio": 0.5, "minImprovementSol": 0.001, "uncertaintySol": 0.001, "cooldownSeconds": 60},
+        {"lambda": 0.15, "kappaSol": 0.1, "targetRatio": 0.5, "minImprovementSol": 0.001, "uncertaintySol": 0.001, "cooldownSeconds": 60, "forecastHorizonSeconds": 1800},
         {"lambda": 1.0, "kappaSol": 0.3, "targetRatio": 0.35, "minImprovementSol": 0.005, "uncertaintySol": 0.005, "cooldownSeconds": 180},
-        {"lambda": 0.25, "kappaSol": 0.05, "targetRatio": 0.5, "minImprovementSol": 0.0005, "uncertaintySol": 0.0005, "cooldownSeconds": 30, "trendEfficiencyThreshold": 0.75},
-        {"lambda": 0.1, "kappaSol": 0.05, "targetRatio": 0.5, "minImprovementSol": 0.0, "uncertaintySol": 0.0005, "cooldownSeconds": 45, "regimeLookback": 24, "forecastHorizonSeconds": 900},
+        {"lambda": 0.25, "kappaSol": 0.05, "targetRatio": 0.5, "minImprovementSol": 0.0005, "uncertaintySol": 0.0005, "cooldownSeconds": 30, "trendEfficiencyThreshold": 0.75, "forecastHorizonSeconds": 3600},
+        {"lambda": 0.1, "kappaSol": 0.05, "targetRatio": 0.5, "minImprovementSol": 0.0, "uncertaintySol": 0.0005, "cooldownSeconds": 45, "regimeLookback": 24, "forecastHorizonSeconds": 2400},
         {"lambda": 2.0, "kappaSol": 0.5, "targetRatio": 0.25, "minImprovementSol": 0.01, "uncertaintySol": 0.01, "cooldownSeconds": 300, "trendLogReturnThreshold": 0.04},
-        {"lambda": 0.3, "kappaSol": 0.15, "targetRatio": 0.6, "minImprovementSol": 0.002, "uncertaintySol": 0.002, "cooldownSeconds": 90, "regimeLookback": 8, "forecastHorizonSeconds": 240},
+        {"lambda": 0.3, "kappaSol": 0.15, "targetRatio": 0.6, "minImprovementSol": 0.002, "uncertaintySol": 0.002, "cooldownSeconds": 90, "regimeLookback": 8, "forecastHorizonSeconds": 900},
     ]
     seen = {tuple(sorted(configs[0].items()))}
     for sc in structured:
@@ -116,7 +116,7 @@ def generate_parameter_grid(max_configs: int = 256, seed: int = 42) -> list[dict
             "regimeLookback": int(round(6 + u_lb[i] * (48 - 6))),
             "trendEfficiencyThreshold": round(float(0.45 + u_eff[i] * (0.85 - 0.45)), 4),
             "trendLogReturnThreshold": round(float(0.005 + u_tr[i] * (0.075 - 0.005)), 4),
-            "forecastHorizonSeconds": int(round(120 + u_hor[i] * (1800 - 120))),
+            "forecastHorizonSeconds": int(round(300 + u_hor[i] * (3600 - 300))),
         }
         key = tuple(sorted(cand.items()))
         if key not in seen:

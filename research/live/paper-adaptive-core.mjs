@@ -40,9 +40,12 @@ export function restoreVirtualModel({state,row,snapshot,reviewed}){
  model.lastActionTime=row.lastActionTime??Math.floor(state.frozenAt/1000);model.rebalances=row.rebalances??0;model.rebalanceTurnover=rawHuman(row.turnoverYRaw??'0',ydec);
  const actBin=map.get(i.activeId),actX=actBin?rawHuman(actBin.amountXRaw,xdec):0,actY=actBin?rawHuman(actBin.amountYRaw,ydec):0,actTot=actX*latest.ref.price+actY;
  const activeBinRatio=actTot>0&&Number.isFinite(actY/actTot)?actY/actTot:(latest.activeBinRatio??null);
+ const activeBinAllowed=!!(actBin&&raw(actBin.liquiditySupplyRaw)>0n&&!actBin.hasActiveOrders&&actTot>0);
+ const activeBinRaw=activeBinAllowed?{xRaw:actBin.amountXRaw,yRaw:actBin.amountYRaw,decimalsX:xdec,decimalsY:ydec}:null;
+ const blockedBins=[...map.values()].filter(b=>b.hasActiveOrders||raw(b.liquiditySupplyRaw)<=0n).map(b=>b.binId);
  model.lastRegime=state.observationLog?.market?.regime??null;
  if(latest.proxyMarkout)model.proxyMarkout=latest.proxyMarkout;
- model.history=observations.slice(0,-1);E.event(model,cfg,{...latest,activeBinRatio,id:'virtual-market:'+latest.id});
+ model.history=observations.slice(0,-1);E.event(model,cfg,{...latest,activeBinRatio,activeBinRaw,activeBinAllowed,blockedBins,id:'virtual-market:'+latest.id});
  const bins=[...map.values()],external=bins.flatMap(b=>{const x=rawHuman(b.amountXRaw,xdec),y=rawHuman(b.amountYRaw,ydec);return x+y>0?[{id:b.binId,externalLiquiditySol:x*E.price(cfg,b.binId)+y}]:[]});
  if(external.length)E.event(model,cfg,{type:'POOL_STATE',id:'virtual-pool:'+i.rawHash,t:latest.t,bins:external});
  // The position is marked at the capture/analysis boundary, not the older quote timestamp.
