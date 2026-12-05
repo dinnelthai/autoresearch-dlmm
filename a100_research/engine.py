@@ -142,12 +142,27 @@ def config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     return c
 
 
+_PRICE_CACHE: dict[tuple[float, float], dict[int, float]] = {}
+
+
 def price(c: dict[str, Any], bid: int) -> float:
     if isinstance(bid, bool) or not isinstance(bid, int):
         raise ValueError("bin id must be integer")
-    p = c["anchorPrice"] * ((1.0 + c["binStepBps"] / 10000.0) ** bid)
+    key = (c["anchorPrice"], c["binStepBps"])
+    bucket = _PRICE_CACHE.get(key)
+    if bucket is not None:
+        cached = bucket.get(bid)
+        if cached is not None:
+            return cached
+    else:
+        if len(_PRICE_CACHE) >= 32:
+            _PRICE_CACHE.clear()
+        bucket = {}
+        _PRICE_CACHE[key] = bucket
+    p = key[0] * ((1.0 + key[1] / 10000.0) ** bid)
     if not math.isfinite(p) or p <= 0.0:
         raise ValueError("bin price invalid")
+    bucket[bid] = p
     return p
 
 
@@ -1123,13 +1138,25 @@ def apply_action(s: dict[str, Any], c: dict[str, Any], action: dict[str, Any], t
     return {"status": "PARTIAL" if opts.get("partial") else "CONFIRMED", **d}
 
 
-def _swap_event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any]) -> dict[str, Any]:
-    p = price(c, e["bin"])
+def _swap_event(
+    s: dict[str, Any],
+    c: dict[str, Any],
+    e: dict[str, Any],
+    *,
+    bin_map: dict[int, dict[str, Any]] | None = None,
+    record_fill: bool = True,
+) -> dict[str, Any]:
+    bid = e["bin"]
+    p = price(c, bid)
     q = _finite(e["baseQty"], "swap baseQty")
-    ext = _finite(e.get("externalLiquiditySol") if e.get("externalLiquiditySol") is not None else s["poolBins"].get(e["bin"]), "external liquidity", EPS)
+    ext_raw = e.get("externalLiquiditySol")
+    ext = _finite(ext_raw if ext_raw is not None else s["poolBins"].get(bid), "external liquidity", EPS)
     fx = _finite(e["mmFeeX"], "MM fee X")
     fy = _finite(e["mmFeeY"], "MM fee Y")
-    b = next((x for x in s["bins"] if x["id"] == e["bin"]), None)
+    if bin_map is not None:
+        b = bin_map.get(bid)
+    else:
+        b = next((x for x in s["bins"] if x["id"] == bid), None)
     if not b or b["liquidity"] < EPS or q == 0:
         return {"status": "NO_ACTIVE_EXPOSURE", "requestedBaseQty": 0.0, "filledBaseQty": 0.0}
     share = b["liquidity"] / (ext + b["liquidity"])
@@ -1152,21 +1179,22 @@ def _swap_event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any]) -> dict
     s["pendingFees"]["y"] += fee_y
     s["feesEarned"]["x"] += fee_x
     s["feesEarned"]["y"] += fee_y
-    ref = s["market"]["ref"]["price"] if fresh(s, c, e["t"]) else None
-    s["fills"].append(
-        {
-            "id": e["id"],
-            "t": e["t"],
-            "kind": "LP",
-            "bin": e["bin"],
-            "q": d,
-            "price": p,
-            "reference": ref,
-            "feeX": fee_x,
-            "feeY": fee_y,
-            "share": share,
-        }
-    )
+    if record_fill:
+        ref = s["market"]["ref"]["price"] if fresh(s, c, e["t"]) else None
+        s["fills"].append(
+            {
+                "id": e["id"],
+                "t": e["t"],
+                "kind": "LP",
+                "bin": bid,
+                "q": d,
+                "price": p,
+                "reference": ref,
+                "feeX": fee_x,
+                "feeY": fee_y,
+                "share": share,
+            }
+        )
     return {"status": "INVENTORY_LIMITED" if amount + EPS < requested else "FILLED_PROXY", "requestedBaseQty": requested, "filledBaseQty": amount, "share": share}
 
 
@@ -1177,7 +1205,16 @@ def _record(s: dict[str, Any], p: float, t: float) -> None:
     s["curve"].append({"t": t, "nav": v, "adjusted": adjusted, "drawdown": ((peak - adjusted) / peak) if peak > EPS else 0.0, **balances(s)})
 
 
-def event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any], record_risk: bool = True) -> dict[str, Any] | None:
+def event(
+    s: dict[str, Any],
+    c: dict[str, Any],
+    e: dict[str, Any],
+    record_risk: bool = True,
+    *,
+    precomputed_refs: dict[int, dict[str, Any]] | None = None,
+    bin_map: dict[int, dict[str, Any]] | None = None,
+    sim_fast: bool = False,
+) -> dict[str, Any] | None:
     eid = e["id"]
     if eid in s["seen"]:
         raise ValueError("duplicate event")
@@ -1188,15 +1225,18 @@ def event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any], record_risk: 
     if et == "MARKET":
         if not s["pool"]:
             s["pool"] = e["pool"]
-        ref = reference(e, c)
+        ref = precomputed_refs.get(id(e)) if precomputed_refs is not None else None
+        if ref is None:
+            ref = reference(e, c)
         s["market"] = {**e, "ref": ref}
         if ref["valid"]:
-            s["history"].append(s["market"])
-            mature(s, c, s["market"])
+            if not sim_fast:
+                s["history"].append(s["market"])
+                mature(s, c, s["market"])
         else:
             s["quality"].append({"id": eid, "reason": ref["reason"]})
     elif et == "SWAP":
-        fill_res = _swap_event(s, c, e)
+        fill_res = _swap_event(s, c, e, bin_map=bin_map, record_fill=not sim_fast)
     elif et == "POOL_STATE":
         s["poolBins"] = {int(b["id"]): _finite(b["externalLiquiditySol"], "external liquidity", EPS) for b in e["bins"]}
     elif et == "LIQUIDITY_UPDATE":
@@ -1219,7 +1259,7 @@ def event(s: dict[str, Any], c: dict[str, Any], e: dict[str, Any], record_risk: 
     return fill_res
 
 
-def _clone_state_for_sim(s: dict[str, Any], history_keep: int = 64) -> dict[str, Any]:
+def _clone_state_for_sim(s: dict[str, Any], history_keep: int = 64, *, lightweight: bool = False) -> dict[str, Any]:
     """Fast structural clone for scenario evaluation without deep-copying immutable history/poolBins."""
     return {
         "wallet": {"x": s["wallet"]["x"], "y": s["wallet"]["y"]},
@@ -1229,23 +1269,23 @@ def _clone_state_for_sim(s: dict[str, Any], history_keep: int = 64) -> dict[str,
         "rewardsEarned": {"x": s["rewardsEarned"]["x"], "y": s["rewardsEarned"]["y"]},
         "poolBins": s["poolBins"],
         "claimed": {"x": s["claimed"]["x"], "y": s["claimed"]["y"]},
-        "fills": [dict(f) for f in s["fills"]],
-        "marks": list(s["marks"]),
+        "fills": [] if lightweight else [dict(f) for f in s["fills"]],
+        "marks": [] if lightweight else list(s["marks"]),
         "market": s["market"],
-        "history": s["history"][-history_keep:],
+        "history": [] if lightweight else s["history"][-history_keep:],
         "baseline": {"x": s["baseline"]["x"], "y": s["baseline"]["y"]},
         "initialNav": s["initialNav"],
         "externalFlows": s["externalFlows"],
         "cost": s["cost"],
         "turnover": s["turnover"],
         "rebalances": s["rebalances"],
-        "receipts": list(s["receipts"]),
+        "receipts": [] if lightweight else list(s["receipts"]),
         "pending": None if s.get("pending") is None else copy.deepcopy(s["pending"]),
         "lastActionTime": s["lastActionTime"],
         "curve": [],
-        "seen": set(s["seen"]) if isinstance(s.get("seen"), set) else set(),
+        "seen": set() if lightweight else (set(s["seen"]) if isinstance(s.get("seen"), set) else set()),
         "lastTime": s["lastTime"],
-        "quality": list(s["quality"]),
+        "quality": [] if lightweight else list(s["quality"]),
         "status": s["status"],
         "decisions": s["decisions"],
         "allowDispose": s["allowDispose"],
@@ -1543,6 +1583,9 @@ def evaluate(
     scenarios: list[dict[str, Any]],
     mapped_start: dict[str, Any] | None = None,
     pre_filter: Callable[[list[dict[str, Any]]], str | None] | None = None,
+    *,
+    precomputed_regime: dict[str, Any] | None = None,
+    precomputed_refs: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     try:
         if not fresh(s, c):
@@ -1550,17 +1593,21 @@ def evaluate(
         if not scenarios or any(not v.get("events") for v in scenarios):
             raise ValueError("SCENARIO_SAMPLE_EMPTY")
         p = s["market"]["ref"]["price"]
-        base = nav(s, p)
         hold_balances = balances(s)
+        base = hold_balances["x"] * p + hold_balances["y"]
         if not math.isfinite(base) or base <= 0:
             raise ValueError("SCENARIO_BASE_INVALID")
 
-        start = _clone_state_for_sim(mapped_start if mapped_start is not None else s, history_keep=c["regimeLookback"])
+        start = _clone_state_for_sim(
+            mapped_start if mapped_start is not None else s,
+            history_keep=c["regimeLookback"],
+            lightweight=(precomputed_regime is not None),
+        )
         start["pending"] = None
         if mapped_start is None:
             apply_action(start, c, action, s["lastTime"])
 
-        g = classify(start, c)
+        g = precomputed_regime if precomputed_regime is not None else classify(start, c)
         rr = risk(start, c, p)
         if action["type"] in ("OPEN", "ADD", "REPOSITION"):
             if not start["bins"]:
@@ -1590,68 +1637,139 @@ def evaluate(
             if err is not None:
                 raise ValueError(err)
 
+        if precomputed_refs is None:
+            precomputed_refs = {
+                id(e): reference(e, c)
+                for sc in scenarios
+                for e in sc["events"]
+                if e.get("type") == "MARKET"
+            }
+
+        s_fee_x = s["feesEarned"]["x"]
+        s_fee_y = s["feesEarned"]["y"]
+        s_cost = s["cost"]
+        s_base_x = s["baseline"]["x"]
+        s_base_y = s["baseline"]["y"]
+        s_ext_flows = s["externalFlows"]
+        hold_x = hold_balances["x"]
+        hold_y = hold_balances["y"]
+        max_ref_age = c["maxReferenceAge"]
+        src_state = start if mapped_start is not None else s
+        need_submit = mapped_start is None and action["type"] not in ("HOLD", "NO_LP")
+        s_last_time = s["lastTime"]
+
         out = []
         for sc in scenarios:
-            sim = _clone_state_for_sim(start if mapped_start is not None else s, history_keep=c["regimeLookback"])
+            sim = _clone_state_for_sim(src_state, history_keep=0, lightweight=True)
             sim["pending"] = None
-            sim["seen"] = set()
-            sim["lastTime"] = s["lastTime"]
-            sim["quality"] = []
-            if mapped_start is None and action["type"] not in ("HOLD", "NO_LP"):
-                submit(sim, c, action, s["lastTime"])
+            sim["lastTime"] = s_last_time
+            if need_submit:
+                submit(sim, c, action, s_last_time)
+            bin_map = {b["id"]: b for b in sim["bins"]}
             min_nav = base
             peak_nav = base
             max_dd = 0.0
             max_alpha_shortfall = 0.0
             unobserved = 0
 
-            def _observe() -> None:
-                nonlocal min_nav, peak_nav, max_dd, max_alpha_shortfall, unobserved
-                if not fresh(sim, c):
-                    unobserved += 1
-                    return
-                px = sim["market"]["ref"]["price"]
+            # Initial observation at s_last_time (already verified fresh above)
+            m0 = sim["market"]
+            if m0 and m0["ref"]["valid"] and m0["t"] <= s_last_time <= m0["ref"]["expiresAt"] and s_last_time - m0["t"] <= max_ref_age:
+                px = m0["ref"]["price"]
                 v = nav(sim, px)
-                static_nav = hold_balances["x"] * px + hold_balances["y"]
-                min_nav = min(min_nav, v)
-                peak_nav = max(peak_nav, v)
-                max_dd = max(max_dd, peak_nav - v)
-                max_alpha_shortfall = max(max_alpha_shortfall, static_nav - v)
+                static_nav = hold_x * px + hold_y
+                if v < min_nav:
+                    min_nav = v
+                if v > peak_nav:
+                    peak_nav = v
+                dd = peak_nav - v
+                if dd > max_dd:
+                    max_dd = dd
+                ash = static_nav - v
+                if ash > max_alpha_shortfall:
+                    max_alpha_shortfall = ash
+            else:
+                unobserved += 1
 
-            _observe()
             for e in sc["events"]:
-                event(sim, c, e, record_risk=False)
-                _observe()
-                if sim.get("pending") is not None:
+                event(sim, c, e, record_risk=False, precomputed_refs=precomputed_refs, bin_map=bin_map, sim_fast=True)
+                t_now = sim["lastTime"]
+                m_cur = sim["market"]
+                if m_cur and m_cur["ref"]["valid"] and m_cur["t"] <= t_now <= m_cur["ref"]["expiresAt"] and t_now - m_cur["t"] <= max_ref_age:
+                    px = m_cur["ref"]["price"]
+                    v = nav(sim, px)
+                    static_nav = hold_x * px + hold_y
+                    if v < min_nav:
+                        min_nav = v
+                    if v > peak_nav:
+                        peak_nav = v
+                    dd = peak_nav - v
+                    if dd > max_dd:
+                        max_dd = dd
+                    ash = static_nav - v
+                    if ash > max_alpha_shortfall:
+                        max_alpha_shortfall = ash
+                else:
+                    unobserved += 1
+                if sim["pending"] is not None:
                     before_p = sim["pending"]
                     execute_pending(sim, c, e["t"], record_curve=False)
-                    if sim.get("pending") is not before_p:
-                        _observe()
+                    if sim["pending"] is not before_p:
+                        bin_map = {b["id"]: b for b in sim["bins"]}
+                        t_now = sim["lastTime"]
+                        m_cur = sim["market"]
+                        if m_cur and m_cur["ref"]["valid"] and m_cur["t"] <= t_now <= m_cur["ref"]["expiresAt"] and t_now - m_cur["t"] <= max_ref_age:
+                            px = m_cur["ref"]["price"]
+                            v = nav(sim, px)
+                            static_nav = hold_x * px + hold_y
+                            if v < min_nav:
+                                min_nav = v
+                            if v > peak_nav:
+                                peak_nav = v
+                            dd = peak_nav - v
+                            if dd > max_dd:
+                                max_dd = dd
+                            ash = static_nav - v
+                            if ash > max_alpha_shortfall:
+                                max_alpha_shortfall = ash
+                        else:
+                            unobserved += 1
 
-            if sim.get("pending") or any(
+            if sim["pending"] or any(
                 r.get("status") in ("REJECTED", "FAILED", "EXPIRED", "PARTIAL")
-                for r in sim["receipts"][len(s["receipts"]) :]
+                for r in sim["receipts"]
             ):
                 raise ValueError("SCENARIO_EXECUTION_UNAVAILABLE")
             if not fresh(sim, c):
                 raise ValueError("SCENARIO_END_REFERENCE_UNAVAILABLE")
             if unobserved:
                 raise ValueError("SCENARIO_PATH_REFERENCE_UNAVAILABLE")
-            end = report_at(sim, sim["market"]["ref"]["price"])
-            before = report_at(s, sim["market"]["ref"]["price"])
             if any(q.get("reason") == "FROZEN_PATH_SHARE_LIMIT" for q in sim["quality"]):
                 raise ValueError("FROZEN_PATH_SHARE_LIMIT")
+
+            end_p = sim["market"]["ref"]["price"]
+            end_bal = balances(sim)
+            end_nav = end_bal["x"] * end_p + end_bal["y"]
+            end_hodl = s_base_x * end_p + s_base_y
+            end_alpha = end_nav - end_hodl - sim["externalFlows"]
+            end_ratio = (end_bal["x"] * end_p / end_nav) if end_nav > EPS else 0.0
+            end_fee = sim["feesEarned"]["x"] * end_p + sim["feesEarned"]["y"]
+
+            before_nav = hold_x * end_p + hold_y
+            before_alpha = before_nav - end_hodl - s_ext_flows
+            before_fee = s_fee_x * end_p + s_fee_y
+
             out.append(
                 {
                     "name": sc["name"],
-                    "incrementalAlpha": end["alpha"] - before["alpha"],
-                    "pnl": end["nav"] - base,
+                    "incrementalAlpha": end_alpha - before_alpha,
+                    "pnl": end_nav - base,
                     "loss": max(0.0, base - min_nav),
                     "alphaLoss": max(0.0, max_alpha_shortfall),
-                    "terminalLoss": max(0.0, base - end["nav"]),
-                    "ratio": end["ratio"],
-                    "fee": end["fee"] - before["fee"],
-                    "cost": end["cost"] - before["cost"],
+                    "terminalLoss": max(0.0, base - end_nav),
+                    "ratio": end_ratio,
+                    "fee": end_fee - before_fee,
+                    "cost": sim["cost"] - s_cost,
                 }
             )
 
@@ -1678,7 +1796,7 @@ def evaluate(
             "cvar": tail,
             "alphaCvar": alpha_cvar,
             "terminalCvar": term_cvar,
-            "allocation": copy.deepcopy(start["bins"]),
+            "allocation": [{"id": b["id"], "x": b["x"], "y": b["y"], "liquidity": b["liquidity"]} for b in start["bins"]],
             "scenarios": out,
             "risk": rr,
         }
@@ -1721,8 +1839,15 @@ def compare_with_hold(candidate: dict[str, Any], hold: dict[str, Any], c: dict[s
     }
 
 
-def candidate_plans(s: dict[str, Any], c: dict[str, Any], mode: str = "adaptive", allow_acquire_sol: bool = True) -> list[dict[str, Any]]:
-    g = classify(s, c)
+def candidate_plans(
+    s: dict[str, Any],
+    c: dict[str, Any],
+    mode: str = "adaptive",
+    allow_acquire_sol: bool = True,
+    *,
+    precomputed_regime: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    g = precomputed_regime if precomputed_regime is not None else classify(s, c)
     is_open = len(s["bins"]) > 0
     plans: list[dict[str, Any]] = [{"type": "HOLD" if is_open else "NO_LP"}]
     if is_open:
@@ -1817,7 +1942,7 @@ def decide(
     if not market_admission(g):
         return {"action": {"type": "REMOVE_AND_HOLD" if s["bins"] else "NO_LP"}, "reason": "MARKET_GATE", "regime": g["regime"], "risk": r, "candidates": []}
     sc = (forecast_fn or forecast)(s, c)
-    plans = candidate_plans(s, c, mode, allow_acquire_sol=allow_acquire_sol)
+    plans = candidate_plans(s, c, mode, allow_acquire_sol=allow_acquire_sol, precomputed_regime=g)
     reposition_blocked = bool(
         s["bins"]
         and (
@@ -1829,7 +1954,16 @@ def decide(
     if skip_reposition_on_cooldown and reposition_blocked:
         plans = [a for a in plans if a["type"] != "REPOSITION"]
     pre_fn = (lambda bins: allocation_filter({"allocation": bins})) if allocation_filter is not None else None
-    results = [evaluate(s, c, a, sc, pre_filter=pre_fn) for a in plans]
+    precomputed_refs = {
+        id(e): reference(e, c)
+        for scen in sc
+        for e in scen.get("events", ())
+        if e.get("type") == "MARKET"
+    }
+    results = [
+        evaluate(s, c, a, sc, pre_filter=pre_fn, precomputed_regime=g, precomputed_refs=precomputed_refs)
+        for a in plans
+    ]
     base = results[0]
     eff_c = {**c, "uncertaintySol": reference_uncertainty(s, c)}
     for row in results:

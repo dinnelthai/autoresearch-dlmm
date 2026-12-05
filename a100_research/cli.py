@@ -16,15 +16,21 @@ from .synthetic import generate_synthetic_study
 from .warehouse import discover_studies, load_catalog, load_pool_dataset, split_chronological
 
 
-def _pick_default_pool(catalog: dict[str, Any]) -> str:
+def _list_study_pools(catalog: dict[str, Any], min_snapshots: int = 1) -> list[tuple[str, int]]:
     counts: dict[str, int] = {}
     for rev in catalog.get("revisions", []):
         p = rev["pool"]
         rows = int((rev.get("rowsByTable") or {}).get("pool_snapshots", 0))
         counts[p] = counts.get(p, 0) + max(1, rows)
-    if not counts:
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [(p, cnt) for p, cnt in ranked if cnt >= min_snapshots]
+
+
+def _pick_default_pool(catalog: dict[str, Any]) -> str:
+    pools = _list_study_pools(catalog, min_snapshots=1)
+    if not pools:
         raise ValueError("CATALOG_HAS_NO_POOLS")
-    return max(counts.items(), key=lambda kv: kv[1])[0]
+    return pools[0][0]
 
 
 def run_pipeline(
@@ -41,6 +47,7 @@ def run_pipeline(
     verify_hashes: bool = True,
     purge_seconds: int = 480,
     seed: int = 42,
+    workers: int = 0,
 ) -> dict[str, Any]:
     logger = RunLogger(output_dir)
     study_root = Path(study_root).expanduser()
@@ -80,6 +87,7 @@ def run_pipeline(
         top_k=top_k,
         seed=seed,
         logger=logger,
+        workers=workers,
     )
 
     diagnostics = run_ablation_diagnostics(
@@ -120,13 +128,128 @@ def run_pipeline(
         f"All logs and reports written to {logger.run_dir}",
         {k: str(v) for k, v in artifact_paths.items()},
     )
+    inc_test = (sweep_out.get("incumbent") or {}).get("row", {}).get("test") or {}
+    ch_row = (sweep_out.get("challenger") or {}).get("row") or {}
+    ch_test = ch_row.get("test") or {}
+    st_curve = ((sweep_out.get("staticControls") or {}).get("curve") or {}).get("test") or {}
     return {
         "status": "OK",
         "runDir": str(logger.run_dir),
         "pool": target_pool,
+        "quoteSymbol": dataset.quote_symbol,
+        "snapshotCount": dataset.audit["snapshotCount"],
         "verdict": verdict,
+        "metrics": {
+            "incumbentTestAlphaPct": inc_test.get("netAlphaPct"),
+            "incumbentTestMaxDdPct": inc_test.get("maxDrawdownPct"),
+            "tunedTestAlphaPct": ch_test.get("netAlphaPct"),
+            "tunedTestMaxDdPct": ch_test.get("maxDrawdownPct"),
+            "staticCurveTestAlphaPct": st_curve.get("netAlphaPct"),
+            "timingMs": sweep_out.get("timingMs"),
+        },
         "artifacts": {k: str(v) for k, v in artifact_paths.items()},
     }
+
+
+def _fmt_pct(v: Any) -> str:
+    return f"{float(v):+.4f}%" if isinstance(v, (int, float)) else "N/A"
+
+
+def run_all_pools_pipeline(
+    study_root: Path,
+    output_dir: Path,
+    min_snapshots: int = 200,
+    max_pools: int = 0,
+    selection_path: Path | None = None,
+    entry: str = "holding",
+    initial_capital: float = 10.0,
+    device: str = "auto",
+    max_configs: int = 256,
+    top_k: int = 8,
+    cache_dir: Path | None = None,
+    verify_hashes: bool = True,
+    purge_seconds: int = 480,
+    seed: int = 42,
+    workers: int = 0,
+) -> dict[str, Any]:
+    study_root = Path(study_root).expanduser()
+    output_dir = Path(output_dir).expanduser()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cat = load_catalog(study_root)
+    candidates = _list_study_pools(cat, min_snapshots=min_snapshots)
+    if max_pools > 0:
+        candidates = candidates[:max_pools]
+
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for idx, (pool_addr, approx_snaps) in enumerate(candidates, start=1):
+        print(f"\n[{idx}/{len(candidates)}] Evaluating pool {pool_addr} (~{approx_snaps} snapshots)...", flush=True)
+        try:
+            res = run_pipeline(
+                study_root=study_root,
+                output_dir=output_dir,
+                pool=pool_addr,
+                selection_path=selection_path,
+                entry=entry,
+                initial_capital=initial_capital,
+                device=device,
+                max_configs=max_configs,
+                top_k=top_k,
+                cache_dir=cache_dir,
+                verify_hashes=verify_hashes,
+                purge_seconds=purge_seconds,
+                seed=seed,
+                workers=workers,
+            )
+            results.append(res)
+        except Exception as exc:
+            errors.append({"pool": pool_addr, "error": str(exc)})
+            print(f"  [SKIP] {pool_addr}: {exc}", flush=True)
+
+    # Sort summary by best Test Net Alpha descending
+    def _best_alpha(r: dict[str, Any]) -> float:
+        m = r.get("metrics") or {}
+        vals = [v for v in (m.get("tunedTestAlphaPct"), m.get("incumbentTestAlphaPct")) if isinstance(v, (int, float))]
+        return max(vals) if vals else -1e9
+
+    ranked = sorted(results, key=_best_alpha, reverse=True)
+    lines = [
+        f"# Meteora DLMM 全 CA 跨池批量评测汇总 ({cat.get('study', study_root.name)})",
+        "",
+        f"- 评测池子总数: **{len(ranked)}**（跳过/失败: {len(errors)}，最低快照门槛: {min_snapshots}）",
+        f"- 每池筛选配置数: `{max_configs}`，精确复核 Top-K: `{top_k}`，Purge: `{purge_seconds}s`",
+        "",
+        "| 排名 | Pool (CA) | 计价 | 快照数 | 静态 Curve Test | 默认 Adaptive Test | 调优 Adaptive Test | 调优 MaxDD | 结论 | 报告目录 |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for rank_i, r in enumerate(ranked, start=1):
+        m = r.get("metrics") or {}
+        vc = (r.get("verdict") or {}).get("verdictCode", "UNKNOWN")
+        run_name = Path(r["runDir"]).name
+        lines.append(
+            f"| {rank_i} | `{r['pool']}` | {r.get('quoteSymbol', '?')} | {r.get('snapshotCount', 0)} "
+            f"| {_fmt_pct(m.get('staticCurveTestAlphaPct'))} | {_fmt_pct(m.get('incumbentTestAlphaPct'))} "
+            f"| {_fmt_pct(m.get('tunedTestAlphaPct'))} | {_fmt_pct(m.get('tunedTestMaxDdPct'))} | `{vc}` | `{run_name}` |"
+        )
+    if errors:
+        lines.extend(["", "## 跳过 / 异常池子", ""])
+        for err in errors:
+            lines.append(f"- `{err['pool']}`: `{err['error']}`")
+
+    md_path = output_dir / "portfolio_summary.md"
+    json_path = output_dir / "portfolio_summary.json"
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    summary_payload = {
+        "status": "OK",
+        "study": cat.get("study", study_root.name),
+        "evaluatedCount": len(ranked),
+        "errorCount": len(errors),
+        "results": ranked,
+        "errors": errors,
+        "summaryMarkdown": str(md_path),
+    }
+    json_path.write_text(json.dumps(summary_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return summary_payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -168,6 +291,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--cache-dir", default=None)
     p_run.add_argument("--purge-seconds", type=int, default=480)
     p_run.add_argument("--seed", type=int, default=42)
+    p_run.add_argument("--workers", type=int, default=0, help="CPU worker processes for exact verification (0=auto)")
+    p_run.add_argument("--all-pools", action="store_true", help="Evaluate all pools meeting --min-snapshots and emit portfolio_summary.md")
+    p_run.add_argument("--min-snapshots", type=int, default=200, help="Minimum snapshots per pool when --all-pools is set")
+    p_run.add_argument("--max-pools", type=int, default=0, help="Optional cap on pools evaluated in --all-pools mode (0=all)")
     p_run.add_argument("--no-verify-hashes", action="store_true")
 
     args = parser.parse_args(argv)
@@ -204,21 +331,41 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "OK", "studyRoot": str(sdir)}, indent=2))
         return 0
     if args.cmd == "run":
-        res = run_pipeline(
-            study_root=Path(args.study_root),
-            output_dir=Path(args.output_dir),
-            pool=args.pool,
-            selection_path=Path(args.selection) if args.selection else None,
-            entry=args.entry,
-            initial_capital=args.initial_capital,
-            device=args.device,
-            max_configs=args.max_configs,
-            top_k=args.top_k,
-            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
-            verify_hashes=not args.no_verify_hashes,
-            purge_seconds=args.purge_seconds,
-            seed=args.seed,
-        )
+        if args.all_pools:
+            res = run_all_pools_pipeline(
+                study_root=Path(args.study_root),
+                output_dir=Path(args.output_dir),
+                min_snapshots=args.min_snapshots,
+                max_pools=args.max_pools,
+                selection_path=Path(args.selection) if args.selection else None,
+                entry=args.entry,
+                initial_capital=args.initial_capital,
+                device=args.device,
+                max_configs=args.max_configs,
+                top_k=args.top_k,
+                cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+                verify_hashes=not args.no_verify_hashes,
+                purge_seconds=args.purge_seconds,
+                seed=args.seed,
+                workers=args.workers,
+            )
+        else:
+            res = run_pipeline(
+                study_root=Path(args.study_root),
+                output_dir=Path(args.output_dir),
+                pool=args.pool,
+                selection_path=Path(args.selection) if args.selection else None,
+                entry=args.entry,
+                initial_capital=args.initial_capital,
+                device=args.device,
+                max_configs=args.max_configs,
+                top_k=args.top_k,
+                cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+                verify_hashes=not args.no_verify_hashes,
+                purge_seconds=args.purge_seconds,
+                seed=args.seed,
+                workers=args.workers,
+            )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     return 1

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import multiprocessing as mp
+import os
 import time
 from typing import Any
 
@@ -806,6 +808,56 @@ def _strip_replays(summary: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in summary.items() if k != "replays"}
 
 
+_VERIFY_CTX: dict[str, Any] = {}
+
+
+def _verify_worker(task: dict[str, Any]) -> dict[str, Any]:
+    ctx = _VERIFY_CTX
+    train_segs = ctx["train_segs"]
+    val_segs = ctx["val_segs"]
+    test_segs = ctx["test_segs"]
+    initial_quote_y = ctx["initial_quote_y"]
+    entry = ctx["entry"]
+    kind = task["kind"]
+    if kind == "adaptive":
+        cid = task["configId"]
+        ov = task["overrides"]
+        tr = replay_split_exact(train_segs, ov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=(cid == 0))
+        va = replay_split_exact(val_segs, ov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=(cid == 0))
+        te = replay_split_exact(test_segs, ov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=True) if cid == 0 else None
+        return {"kind": "adaptive", "configId": cid, "train": tr, "validation": va, "test": te}
+    if kind == "static":
+        st_mode = task["mode"]
+        return {
+            "kind": "static",
+            "mode": st_mode,
+            "train": _strip_replays(replay_split_exact(train_segs, None, st_mode, initial_quote_y=initial_quote_y, entry=entry)),
+            "validation": _strip_replays(replay_split_exact(val_segs, None, st_mode, initial_quote_y=initial_quote_y, entry=entry)),
+            "test": _strip_replays(replay_split_exact(test_segs, None, st_mode, initial_quote_y=initial_quote_y, entry=entry)),
+        }
+    if kind == "challenger_split":
+        split_name = task["split"]
+        segs = train_segs if split_name == "train" else (val_segs if split_name == "validation" else test_segs)
+        return {
+            "kind": "challenger_split",
+            "split": split_name,
+            "result": replay_split_exact(segs, task["overrides"], "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=True),
+        }
+    raise ValueError(f"Unknown verify task kind: {kind}")
+
+
+def _run_verify_tasks(tasks: list[dict[str, Any]], workers: int) -> list[dict[str, Any]]:
+    eff_workers = min(os.cpu_count() or 1, 12) if workers <= 0 else workers
+    if eff_workers > 1 and len(tasks) > 1 and "fork" in mp.get_all_start_methods():
+        try:
+            ctx = mp.get_context("fork")
+            with ctx.Pool(processes=min(eff_workers, len(tasks))) as pool:
+                return pool.map(_verify_worker, tasks)
+        except Exception:
+            pass
+    return [_verify_worker(t) for t in tasks]
+
+
 def run_gpu_sweep(
     train_segs: list[PoolSegment],
     val_segs: list[PoolSegment],
@@ -817,6 +869,7 @@ def run_gpu_sweep(
     top_k: int = 12,
     seed: int = 42,
     logger: Any = None,
+    workers: int = 0,
 ) -> dict[str, Any]:
     device, device_info = select_device(device_request)
     configs = generate_parameter_grid(max_configs=max_configs, seed=seed)
@@ -854,85 +907,113 @@ def run_gpu_sweep(
     verified_rows: list[dict[str, Any]] = []
     incumbent_bundle: dict[str, Any] | None = None
     best_train_challenger: dict[str, Any] | None = None
+    screen_by_id = {r["configId"]: r for r in screen_rows}
 
-    for cid in selected_ids:
-        ov = configs[cid]
-        tr = replay_split_exact(train_segs, ov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=(cid == 0))
-        va = replay_split_exact(val_segs, ov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=(cid == 0))
-        te = replay_split_exact(test_segs, ov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=True) if cid == 0 else None
-        row = {
-            "configId": cid,
-            "isIncumbent": cid == 0,
-            "overrides": ov,
-            "screen": next(r for r in screen_rows if r["configId"] == cid),
-            "train": _strip_replays(tr),
-            "validation": _strip_replays(va),
-            "test": _strip_replays(te) if te is not None else None,
+    _VERIFY_CTX.clear()
+    _VERIFY_CTX.update(
+        {
+            "train_segs": train_segs,
+            "val_segs": val_segs,
+            "test_segs": test_segs,
+            "initial_quote_y": initial_quote_y,
+            "entry": entry,
         }
-        verified_rows.append(row)
-        if cid == 0:
-            incumbent_bundle = {"row": row, "train": tr, "validation": va, "test": te}
-        else:
-            train_ok = (
-                tr["score"] is not None
-                and incumbent_bundle is not None
-                and incumbent_bundle["train"]["score"] is not None
-                and tr["riskBreaches"] <= incumbent_bundle["train"]["riskBreaches"]
-                and tr["score"] > incumbent_bundle["train"]["score"] + 1e-4
-            )
-            has_val = (
-                incumbent_bundle is not None
-                and incumbent_bundle["validation"]["segmentCount"] > 0
-                and incumbent_bundle["validation"]["score"] is not None
-            )
-            val_ok = (
-                not has_val
-                or (
-                    va["score"] is not None
-                    and va["riskBreaches"] <= incumbent_bundle["validation"]["riskBreaches"]
-                    and va["score"] > incumbent_bundle["validation"]["score"] + 1e-4
+    )
+    try:
+        batch_tasks: list[dict[str, Any]] = [
+            {"kind": "adaptive", "configId": cid, "overrides": configs[cid]}
+            for cid in selected_ids
+        ] + [
+            {"kind": "static", "mode": st_mode}
+            for st_mode in ("no_lp", "spot", "curve", "bid_ask")
+        ]
+        batch_outputs = _run_verify_tasks(batch_tasks, workers=workers)
+
+        adaptive_results = [o for o in batch_outputs if o["kind"] == "adaptive"]
+        static_controls: dict[str, Any] = {
+            o["mode"]: {"train": o["train"], "validation": o["validation"], "test": o["test"]}
+            for o in batch_outputs
+            if o["kind"] == "static"
+        }
+
+        for out_item in adaptive_results:
+            cid = out_item["configId"]
+            ov = configs[cid]
+            tr = out_item["train"]
+            va = out_item["validation"]
+            te = out_item["test"]
+            row = {
+                "configId": cid,
+                "isIncumbent": cid == 0,
+                "overrides": ov,
+                "screen": screen_by_id[cid],
+                "train": _strip_replays(tr),
+                "validation": _strip_replays(va),
+                "test": _strip_replays(te) if te is not None else None,
+            }
+            verified_rows.append(row)
+            if cid == 0:
+                incumbent_bundle = {"row": row, "train": tr, "validation": va, "test": te}
+            else:
+                train_ok = (
+                    tr["score"] is not None
+                    and incumbent_bundle is not None
+                    and incumbent_bundle["train"]["score"] is not None
+                    and tr["riskBreaches"] <= incumbent_bundle["train"]["riskBreaches"]
+                    and tr["score"] > incumbent_bundle["train"]["score"] + 1e-4
                 )
-            )
-            if train_ok and val_ok:
-                if best_train_challenger is None:
-                    best_train_challenger = row
-                else:
-                    cur_key = (va["score"] if has_val else tr["score"], tr["score"])
-                    prev_key = (
-                        best_train_challenger["validation"]["score"] if has_val else best_train_challenger["train"]["score"],
-                        best_train_challenger["train"]["score"],
+                has_val = (
+                    incumbent_bundle is not None
+                    and incumbent_bundle["validation"]["segmentCount"] > 0
+                    and incumbent_bundle["validation"]["score"] is not None
+                )
+                val_ok = (
+                    not has_val
+                    or (
+                        va["score"] is not None
+                        and va["riskBreaches"] <= incumbent_bundle["validation"]["riskBreaches"]
+                        and va["score"] > incumbent_bundle["validation"]["score"] + 1e-4
                     )
-                    if cur_key > prev_key:
+                )
+                if train_ok and val_ok:
+                    if best_train_challenger is None:
                         best_train_challenger = row
+                    else:
+                        cur_key = (va["score"] if has_val else tr["score"], tr["score"])
+                        prev_key = (
+                            best_train_challenger["validation"]["score"] if has_val else best_train_challenger["train"]["score"],
+                            best_train_challenger["train"]["score"],
+                        )
+                        if cur_key > prev_key:
+                            best_train_challenger = row
 
-    # Evaluate Frozen Test once on the single Train+Validation-gated challenger
-    challenger_bundle: dict[str, Any] | None = None
-    if best_train_challenger is not None:
-        cov = best_train_challenger["overrides"]
-        te_ch = replay_split_exact(test_segs, cov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=True)
-        best_train_challenger["test"] = _strip_replays(te_ch)
-        challenger_bundle = {
-            "row": best_train_challenger,
-            "train": replay_split_exact(train_segs, cov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=True),
-            "validation": replay_split_exact(val_segs, cov, "adaptive", initial_quote_y=initial_quote_y, entry=entry, record_steps=True),
-            "test": te_ch,
-        }
-
-    # Static controls & HODL on Val and Test
-    static_controls: dict[str, Any] = {}
-    for st_mode in ("no_lp", "spot", "curve", "bid_ask"):
-        static_controls[st_mode] = {
-            "train": _strip_replays(replay_split_exact(train_segs, None, st_mode, initial_quote_y=initial_quote_y, entry=entry)),
-            "validation": _strip_replays(replay_split_exact(val_segs, None, st_mode, initial_quote_y=initial_quote_y, entry=entry)),
-            "test": _strip_replays(replay_split_exact(test_segs, None, st_mode, initial_quote_y=initial_quote_y, entry=entry)),
-        }
+        # Evaluate Frozen Test + step traces in parallel on the single Train+Validation-gated challenger
+        challenger_bundle: dict[str, Any] | None = None
+        if best_train_challenger is not None:
+            cov = best_train_challenger["overrides"]
+            ch_tasks = [
+                {"kind": "challenger_split", "split": sp, "overrides": cov}
+                for sp in ("train", "validation", "test")
+            ]
+            ch_out = {o["split"]: o["result"] for o in _run_verify_tasks(ch_tasks, workers=workers)}
+            te_ch = ch_out["test"]
+            best_train_challenger["test"] = _strip_replays(te_ch)
+            challenger_bundle = {
+                "row": best_train_challenger,
+                "train": ch_out["train"],
+                "validation": ch_out["validation"],
+                "test": te_ch,
+            }
+    finally:
+        _VERIFY_CTX.clear()
 
     verify_ms = (time.perf_counter() - t1) * 1000.0
+    eff_workers = min(os.cpu_count() or 1, 12) if workers <= 0 else workers
     if logger:
         logger.log(
             "EXACT_VERIFY_DONE",
-            f"Verified {len(verified_rows)} configs + static controls in {verify_ms:.1f} ms",
-            {"verifiedCount": len(verified_rows), "verifyMs": round(verify_ms, 2)},
+            f"Verified {len(verified_rows)} configs + static controls in {verify_ms:.1f} ms (workers={eff_workers})",
+            {"verifiedCount": len(verified_rows), "verifyMs": round(verify_ms, 2), "workers": eff_workers},
         )
 
     return {
